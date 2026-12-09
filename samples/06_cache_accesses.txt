@@ -1,0 +1,7 @@
+// Preload R1 = 0, R2 = 16, R3 = 32.
+// Repeated access to one block should hit; moving to new blocks can miss/evict.
+L.D F0, 0(R1)
+L.D F2, 8(R1)
+L.D F4, 0(R2)
+L.D F6, 0(R3)
+L.D F8, 0(R1)

@@ -1,0 +1,6 @@
+// Preload F0 = 8, F2 = 2, F4 = 3, F6 = 4, F8 = 5.
+// Repeated writes to F10 demonstrate WAW renaming; source reads exercise RAW/WAR.
+DIV.D F10, F0, F2
+ADD.D F12, F10, F4
+MUL.D F10, F6, F8
+SUB.D F14, F10, F12

@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Microprocessor Simulator · Tomasulo &amp; Pipeline</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-mode="tomasulo">
+
+  <!-- Icon sprite (inline so it works from file://) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></symbol>
+      <symbol id="i-step" viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></symbol>
+      <symbol id="i-ff" viewBox="0 0 24 24"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></symbol>
+      <symbol id="i-reset" viewBox="0 0 24 24"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></symbol>
+      <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></symbol>
+      <symbol id="i-upload"viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></symbol>
+    </defs>
+  </svg>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo"><svg class="ic"><use href="#i-cpu"/></svg></div>
+      <div>
+        <h1>Microprocessor Simulator</h1>
+        <p>Tomasulo dynamic scheduling &middot; classic 5-stage pipeline</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div class="segmented" id="modeSwitch" role="group" aria-label="Architecture mode">
+        <button type="button" class="seg active" data-mode="tomasulo">Tomasulo</button>
+        <button type="button" class="seg" data-mode="pipeline">Regular Pipeline</button>
+      </div>
+      <span id="statusPill" class="status-pill idle">Not assembled</span>
+      <div class="cycle-display" title="Current clock cycle"><span>Cycle</span><strong id="cycleCounter">0</strong></div>
+      <button id="themeButton" type="button" class="icon-btn" title="Toggle light / dark theme" aria-label="Toggle theme">
+        <svg class="ic ic-moon"><use href="#i-moon"/></svg>
+        <svg class="ic ic-sun"><use href="#i-sun"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="controlbar">
+    <div class="ctl-group">
+      <button id="assembleButton" type="button" class="btn btn-primary" title="Parse the program and reset the simulator (Ctrl+Enter)">
+        <svg class="ic"><use href="#i-reset"/></svg>Assemble / Reset
+      </button>
+    </div>
+    <div class="ctl-group">
+      <button id="backButton" type="button" class="btn" title="Go back one cycle (Left arrow)">
+        <svg class="ic"><use href="#i-back"/></svg>Back
+      </button>
+      <button id="stepButton" type="button" class="btn btn-accent" title="Advance one cycle (Right arrow)">
+        <svg class="ic"><use href="#i-step"/></svg>Step
+      </button>
+      <button id="playButton" type="button" class="btn" title="Play / pause (Space)">
+        <svg class="ic" id="playIcon"><use href="#i-play"/></svg><span id="playLabel">Play</span>
+      </button>
+      <label class="speed" title="Cycles per second when playing">
+        <span>Speed</span>
+        <input id="speedSlider" type="range" min="1" max="20" value="5">
+        <output id="speedLabel">5/s</output>
+      </label>
+    </div>
+    <div class="ctl-group">
+      <input id="runNInput" type="number" min="1" value="10" aria-label="Number of cycles to run">
+      <button id="runNButton" type="button" class="btn" title="Run N cycles">Run N</button>
+      <button id="runEndButton" type="button" class="btn" title="Run until the program finishes">
+        <svg class="ic"><use href="#i-ff"/></svg>Run to end
+      </button>
+    </div>
+    <div class="ctl-group">
+      <button id="sidebarToggle" type="button" class="btn" title="Show / hide the program and configuration panel" aria-pressed="true">
+        <svg class="ic"><use href="#i-panel"/></svg><span id="sidebarLabel">Hide setup</span>
+      </button>
+    </div>
+    <div class="ctl-hint">&larr; &rarr; step &middot; Space play &middot; Ctrl+Enter assemble</div>
+    <div class="progress" id="progressWrap" aria-hidden="true"><div id="progressBar"></div></div>
+  </div>
+
+  <div id="toastArea" class="toast-area" role="status" aria-live="polite"></div>
+
+  <div class="layout">
+
+    <!-- ============ SIDEBAR: program + configuration ============ -->
+    <aside class="sidebar">
+      <section class="card">
+        <div class="card-head">
+          <h2>Setup</h2>
+          <div class="segmented small" id="setupTabs" role="tablist">
+            <button type="button" class="seg active" data-setup="setupProgram" role="tab">Program</button>
+            <button type="button" class="seg" data-setup="setupConfig" role="tab">Config</button>
+          </div>
+        </div>
+
+        <div id="setupProgram" class="setup-pane active">
+          <div class="row-gap">
+            <label class="file-btn" title="Load a .txt assembly file">
+              <svg class="ic"><use href="#i-upload"/></svg>Load file
+              <input id="fileInput" type="file" accept=".txt,.asm,.s,text/plain">
+            </label>
+            <select id="sampleSelect" aria-label="Sample programs"></select>
+          </div>
+          <p id="sampleDesc" class="hint"></p>
+
+          <div class="editor">
+            <pre id="gutter" class="gutter" aria-hidden="true">1</pre>
+            <textarea id="programText" spellcheck="false" wrap="off" aria-label="Assembly program"></textarea>
+          </div>
+
+          <h3 class="sub">Instruction listing</h3>
+          <div id="programListing" class="listing"></div>
+        </div>
+
+        <div id="setupConfig" class="setup-pane">
+          <details open>
+            <summary>Execution latencies (cycles)</summary>
+            <div class="config-grid">
+              <label>ADD.D <input id="latAdd" type="number" min="1" value="2"></label>
+              <label>SUB.D <input id="latSub" type="number" min="1" value="2"></label>
+              <label>MUL.D <input id="latMul" type="number" min="1" value="10"></label>
+              <label>DIV.D <input id="latDiv" type="number" min="1" value="40"></label>
+              <label>ADDI <input id="latAddi" type="number" min="1" value="1"></label>
+              <label>SUBI <input id="latSubi" type="number" min="1" value="1"></label>
+              <label>BRANCH <input id="latBranch" type="number" min="1" value="1"></label>
+              <label>LOAD (addr) <input id="latLoad" type="number" min="1" value="1"></label>
+              <label>STORE (addr) <input id="latStore" type="number" min="1" value="1"></label>
+            </div>
+          </details>
+          <details open>
+            <summary>Stations &amp; buffers (entries)</summary>
+            <div class="config-grid">
+              <label>FP add RS <input id="fpAddSize" type="number" min="1" value="3"></label>
+              <label>FP mul RS <input id="fpMulSize" type="number" min="1" value="2"></label>
+              <label>Integer RS <input id="intSize" type="number" min="1" value="3"></label>
+              <label>Load buffer <input id="loadSize" type="number" min="1" value="3"></label>
+              <label>Store buffer <input id="storeSize" type="number" min="1" value="3"></label>
+              <label>Queue size <input id="queueSize" type="number" min="1" value="8"></label>
+            </div>
+          </details>
+          <details open>
+            <summary>Cache &amp; memory</summary>
+            <div class="config-grid">
+              <label>Cache bytes <input id="cacheSize" type="number" min="8" value="64"></label>
+              <label>Block bytes <input id="blockSize" type="number" min="8" value="16"></label>
+              <label>Hit latency <input id="hitLatency" type="number" min="1" value="1"></label>
+              <label>Miss penalty <input id="missPenalty" type="number" min="1" value="10"></label>
+              <label>Memory bytes <input id="memorySize" type="number" min="8" value="1024"></label>
+              <label>Random seed <input id="seedInput" type="text" value="123"></label>
+            </div>
+          </details>
+          <details open>
+            <summary>Pre-load registers &amp; memory</summary>
+            <textarea id="preloadText" class="preload" spellcheck="false" placeholder="R1 = 5&#10;F4 = 2.5&#10;MEM[16] = 3.5"></textarea>
+            <p class="hint">One per line: <code>R1 = 5</code>, <code>F4 = 2.5</code>, <code>MEM[16] = 3.5</code>. Press <b>Assemble / Reset</b> to apply any change.</p>
+          </details>
+        </div>
+      </section>
+    </aside>
+
+    <!-- ============ MAIN AREA ============ -->
+    <main class="content">
+
+      <section id="summaryStrip" class="summary-strip" aria-label="Summary"></section>
+
+      <nav class="tabs" role="tablist" aria-label="Views">
+        <button type="button" class="tab active" data-tab="dashTab" role="tab">Dashboard</button>
+        <button type="button" class="tab" data-tab="registersTab" role="tab">Registers</button>
+        <button type="button" class="tab" data-tab="cacheTab" role="tab">Cache &amp; Memory</button>
+        <button type="button" class="tab" data-tab="logTab" role="tab">Log &amp; Stats</button>
+      </nav>
+
+      <!-- ---- Dashboard ---- -->
+      <section id="dashTab" class="tab-pane active">
+        <div class="status-row">
+          <div class="card tomasulo-only">
+            <div class="card-head"><h2>Common Data Bus</h2></div>
+            <div id="cdbCard"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>2-bit branch predictor</h2></div>
+            <div id="predictorState"></div>
+          </div>
+          <div class="card tomasulo-only">
+            <div class="card-head"><h2>Instruction queue</h2><span id="queueCount" class="count"></span></div>
+            <div id="queueTable"></div>
+          </div>
+        </div>
+
+        <div class="dash-main">
+          <div class="card dash-timing">
+            <div class="card-head">
+              <h2 id="timingTitle">Instruction timing</h2>
+              <div id="timingLegend" class="legend"></div>
+            </div>
+            <div id="timingTable" class="table-scroll timing-scroll"></div>
+          </div>
+
+          <div class="tomasulo-only dash-stations">
+            <div class="section-title">Reservation stations &amp; buffers</div>
+            <div id="stationsTables" class="stations-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---- Registers ---- -->
+      <section id="registersTab" class="tab-pane">
+        <div class="card">
+          <div class="card-head">
+            <h2>Register files</h2>
+            <div class="legend">
+              <span class="chip changed">changed this cycle</span>
+              <span class="chip pending">pending (Qi)</span>
+              <label class="check"><input type="checkbox" id="regActiveOnly"> Hide zero registers</label>
+            </div>
+          </div>
+          <h3 class="sub">Integer &mdash; R0&ndash;R31</h3>
+          <div id="integerRegisters" class="reg-grid"></div>
+          <h3 class="sub">Floating point &mdash; F0&ndash;F31</h3>
+          <div id="floatingRegisters" class="reg-grid"></div>
+        </div>
+      </section>
+
+      <!-- ---- Cache & memory ---- -->
+      <section id="cacheTab" class="tab-pane">
+        <div class="card">
+          <div class="card-head"><h2>Data cache</h2><span id="cacheGeometry" class="count"></span></div>
+          <div id="cacheCounters" class="cache-counters"></div>
+          <div id="cacheTable" class="table-scroll"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Memory</h2>
+            <span class="hint inline">Shows memory with dirty cache lines overlaid (write-back).</span>
+          </div>
+          <div class="mem-controls">
+            <button type="button" id="memPrev" class="btn btn-sm">&lsaquo; Prev</button>
+            <span id="memPageLabel" class="count"></span>
+            <button type="button" id="memNext" class="btn btn-sm">Next &rsaquo;</button>
+            <label class="inline-field">Jump to address <input id="memJump" type="number" min="0" placeholder="e.g. 64"></label>
+            <button type="button" id="memJumpBtn" class="btn btn-sm">Go</button>
+            <label class="check"><input type="checkbox" id="memChanged"> Changed rows only</label>
+          </div>
+          <div id="memoryTable" class="table-scroll mem-scroll"></div>
+        </div>
+      </section>
+
+      <!-- ---- Log & stats ---- -->
+      <section id="logTab" class="tab-pane">
+        <div class="card">
+          <div class="card-head"><h2>Statistics</h2></div>
+          <div id="statistics" class="statistics"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Event log</h2>
+            <div id="logFilters" class="filters">
+              <button type="button" class="filter active" data-filter="all">All</button>
+              <button type="button" class="filter cat-cdb" data-filter="cdb">CDB</button>
+              <button type="button" class="filter cat-cache" data-filter="cache">Cache</button>
+              <button type="button" class="filter cat-memory" data-filter="memory">Memory ordering</button>
+              <button type="button" class="filter cat-branch" data-filter="branch">Branch / flush</button>
+              <button type="button" class="filter cat-issue" data-filter="issue">Issue</button>
+            </div>
+          </div>
+          <div id="eventLog" class="log-list"></div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script src="js/config.js"></script>
+  <script src="js/parser.js"></script>
+  <script src="js/memory.js"></script>
+  <script src="js/cache.js"></script>
+  <script src="js/tomasulo.js"></script>
+  <script src="js/pipeline.js"></script>
+  <script src="js/gui.js"></script>
+</body>
+</html>

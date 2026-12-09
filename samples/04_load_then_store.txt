@@ -1,0 +1,4 @@
+// Preload R1 = 64 and F4 = 9.25.
+L.D F0, 0(R1)
+S.D F4, 0(R1)
+L.D F2, 0(R1)

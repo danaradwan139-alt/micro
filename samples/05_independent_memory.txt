@@ -1,0 +1,6 @@
+// Preload R1 = 16 and R2 = 32.
+// The accesses touch distinct blocks and may overlap in Tomasulo mode.
+L.D F0, 0(R1)
+L.D F2, 0(R2)
+S.D F0, 8(R1)
+S.D F2, 8(R2)

@@ -1,0 +1,71 @@
+(function () {
+  const results = document.getElementById('results');
+  function run(name, fn) {
+    try { fn(); results.textContent += 'PASS ' + name + '\n'; }
+    catch (error) { results.textContent += 'FAIL ' + name + ': ' + error.message + '\n'; }
+  }
+  function makeEngine(text, regs) {
+    const config = new Config();
+    config.validate();
+    const parsed = new AssemblyParser().parse(text);
+    new AssemblyParser().validateOperands(parsed.instructions);
+    const memory = new Memory(config.memorySize);
+    memory.seedRandom(config.seed);
+    const cache = new Cache(memory, config);
+    const engine = new Pipeline(parsed.instructions, config, memory, cache);
+    engine.preloadRegisters(regs || {});
+    return engine;
+  }
+  function runToEnd(engine) {
+    engine.runToEnd();
+    if (!engine.finished) throw new Error('pipeline did not terminate');
+  }
+
+  run('Pipeline RAW forwarding', function () {
+    const engine = makeEngine('ADDI R1,R0,#5\nADDI R2,R1,#3\nADDI R3,R2,#1');
+    runToEnd(engine);
+    if (engine.registerR[1] !== 5 || engine.registerR[2] !== 8 || engine.registerR[3] !== 9) throw new Error('wrong forwarding result');
+  });
+
+  run('Pipeline FP forwarding and DIV pipelining', function () {
+    const engine = makeEngine('ADD.D F2,F0,F4\nMUL.D F6,F2,F4\nADD.D F8,F6,F4', { F0: 2, F4: 3 });
+    runToEnd(engine);
+    if (engine.registerF[2] !== 5 || engine.registerF[6] !== 15 || engine.registerF[8] !== 18) throw new Error('wrong FP forwarding result');
+  });
+
+  run('Pipeline load forwarding', function () {
+    const engine = makeEngine('L.D F0,0(R0)\nADD.D F2,F0,F4', { F4: 2.5 });
+    runToEnd(engine);
+    if (typeof engine.registerF[2] !== 'number') throw new Error('missing load-forward result');
+  });
+
+  run('Pipeline store then load', function () {
+    const engine = makeEngine('ADDI R1,R0,#16\nS.D F0,0(R1)\nL.D F2,0(R1)', { F0: 7.25 });
+    runToEnd(engine);
+    if (engine.registerF[2] !== 7.25) throw new Error('store/load mismatch');
+  });
+
+  run('Pipeline branch corrected PC', function () {
+    const engine = makeEngine('ADDI R1,R0,#1\nADDI R2,R0,#1\nBEQ R1,R2,TARGET\nADDI R3,R0,#99\nTARGET:\nADDI R4,R0,#5');
+    runToEnd(engine);
+    if (engine.registerR[3] !== 0 || engine.registerR[4] !== 5) throw new Error('branch result wrong');
+  });
+
+  run('Pipeline loop taken then not-taken', function () {
+    const engine = makeEngine('ADDI R1,R0,#0\nADDI R2,R0,#3\nLOOP:\nADDI R1,R1,#1\nBNE R1,R2,LOOP');
+    runToEnd(engine);
+    if (engine.registerR[1] !== 3) throw new Error('loop count wrong: ' + engine.registerR[1]);
+  });
+
+  run('Pipeline WAW write port separation', function () {
+    const engine = makeEngine('DIV.D F2,F0,F4\nADD.D F2,F6,F8', { F0: 8, F4: 2, F6: 3, F8: 4 });
+    runToEnd(engine);
+    if (engine.registerF[2] !== 7) throw new Error('WAW result wrong');
+  });
+
+  run('Pipeline cache hit miss counters', function () {
+    const engine = makeEngine('L.D F0,0(R0)\nL.D F2,0(R0)');
+    runToEnd(engine);
+    if (engine.cache.misses < 1) throw new Error('missing cache miss');
+  });
+})();
