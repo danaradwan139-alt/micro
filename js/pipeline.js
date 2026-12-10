@@ -1,283 +1,218 @@
-/* In-order regular pipeline engine with forwarding, branch prediction and a shared memory port. */
+/*
+ * In-order 5-stage MIPS pipeline (IF, ID, EX, MEM, WB) following the model used in
+ * CSEN 702 - Practice Assignment 2.
+ *
+ *   Exercise 1B  no forwarding, a register can be written and read in the same cycle
+ *                (WB first half / ID second half), branches stall the fetch until they
+ *                resolve at the end of EX ............................ preset 'ex1b'
+ *   Exercise 1C  full forwarding, predict NOT taken, branch resolved in ID ... 'ex1c'
+ *   Exercise 1D  full forwarding, predict taken, branch resolved in ID ....... 'ex1d'
+ *   Exercise 2   multi-cycle FP units (MUL.D = M1..M7, ADD.D = A1..A4), in-order issue,
+ *                out-of-order completion; WB-port (structural) and WAW hazards are
+ *                detected and reported exactly as in the solution ........ 'ex2'
+ *
+ * Timing rules (they reproduce every table of the assignment):
+ *   IF(i)  = max(IF(i-1)+1, ID(i-1), redirect)    IF is busy until i-1 enters ID
+ *   ID(i)  = max(IF(i)+1, EX(i-1), operand rule)  ID is busy until i-1 enters EX
+ *   EX(i)  = max(ID(i)+1, operand rule)           integer EX is 1 cycle, FP EX = latency
+ *   MEM    = EX end + 1 (FP results pass MEM without using the memory port)
+ *   WB     = MEM end + 1
+ *   No forwarding : a source is read in ID, so ID >= WB(producer).
+ *   Forwarding    : EX >= ready+1 (ready = end of EX for ALU/FP, end of MEM for loads);
+ *                   store data is needed in MEM, so EX >= ready;
+ *                   a branch resolved in ID needs ID >= ready+1.
+ */
 class Pipeline {
-  constructor(instructions, config, memory, cache) {
+  constructor(instructions, config, memory, cache, options) {
     this.instructions = instructions || [];
     this.config = config || new Config();
     this.memory = memory || new Memory(this.config.memorySize);
     this.cache = cache || new Cache(this.memory, this.config);
     this.parser = new AssemblyParser();
+    this.options = Pipeline.mergeOptions(this.config.pipeline, options);
+    this.preloaded = {};
     this.reset();
   }
 
+  /* ------------------------------------------------------------------ options */
+
+  static mergeOptions(...layers) {
+    const out = Object.assign({}, Pipeline.DEFAULTS);
+    out.fpLatencies = {};
+    out.fpPipelined = Object.assign({}, Pipeline.DEFAULTS.fpPipelined);
+    layers.forEach((layer) => {
+      if (!layer) return;
+      Object.keys(layer).forEach((key) => {
+        if (key === 'fpLatencies' || key === 'fpPipelined') out[key] = Object.assign({}, out[key], layer[key]);
+        else out[key] = layer[key];
+      });
+    });
+    return out;
+  }
+
+  /* Change the pipeline model, e.g. pipeline.setOptions({ forwarding: false }). */
+  setOptions(options) {
+    this.options = Pipeline.mergeOptions(this.options, options);
+    this.reset();
+    return this;
+  }
+
+  /* Switch to one of the assignment's set-ups: 'ex1b', 'ex1c', 'ex1d', 'ex2'. */
+  usePreset(name) {
+    const preset = Pipeline.PRESETS[name];
+    if (!preset) throw new Error('Unknown preset "' + name + '". Use one of: ' + Object.keys(Pipeline.PRESETS).join(', ') + '.');
+    return this.setOptions(preset);
+  }
+
+  validateOptions() {
+    const o = this.options;
+    const policies = ['stall', 'predict-not-taken', 'predict-taken', 'dynamic'];
+    if (policies.indexOf(o.branchPolicy) === -1) throw new Error('branchPolicy must be one of: ' + policies.join(', ') + '.');
+    if (['ID', 'EX'].indexOf(o.branchResolveStage) === -1) throw new Error('branchResolveStage must be "ID" or "EX".');
+    if (['detect', 'stall'].indexOf(o.wbConflict) === -1) throw new Error('wbConflict must be "detect" or "stall".');
+  }
+
+  fpLatency(op) {
+    const fromOptions = this.options.fpLatencies[op];
+    if (fromOptions) return fromOptions;
+    const fromConfig = this.config.latencies && this.config.latencies[op];
+    if (fromConfig) return fromConfig;
+    return Pipeline.FP_DEFAULT_LATENCY[op];
+  }
+
+  /* ------------------------------------------------------------------ state */
+
   reset() {
     this.config.validate();
+    this.validateOptions();
     this.cycle = 0;
     this.finished = false;
     this.error = null;
     this.logs = [];
     this.history = [];
     this.dynamic = [];
-    this.predictorBits = 3;
-    this.branchMispredictions = 0;
-    this.flushes = 0;
+    this.hazards = [];
     this.registerR = new Array(32).fill(0);
     this.registerF = new Array(32).fill(0);
-    this.finalRegisterR = this.registerR.slice();
-    this.finalRegisterF = this.registerF.slice();
+    this.applyRegisterValues(this.preloaded);
     this.workMemory = this.memory.snapshot();
-    this.pcVisits = {};
-    this.totalCycles = 0;
     this.buildSchedule();
   }
 
+  /* e.g. preloadRegisters({ R2: 0, R3: 396 }) for Exercise 1 (R3 = R2 + 396). */
   preloadRegisters(regs) {
+    Object.keys(regs || {}).forEach((name) => this.reg(name));
+    this.preloaded = Object.assign({}, this.preloaded, regs);
+    this.reset();
+  }
+
+  applyRegisterValues(regs) {
     Object.keys(regs || {}).forEach((name) => {
-      const match = /^([RF])(\d+)$/i.exec(name);
-      if (!match) throw new Error('Invalid register name "' + name + '".');
-      const kind = match[1].toUpperCase();
-      const index = parseInt(match[2], 10);
-      if (index < 0 || index > 31) throw new Error('Register index out of range: "' + name + '".');
-      if (kind === 'R') this.registerR[index] = regs[name];
-      else this.registerF[index] = regs[name];
-      if (index !== 0 || kind !== 'R') {
-        if (kind === 'R') this.finalRegisterR[index] = regs[name];
-        else this.finalRegisterF[index] = regs[name];
-      }
+      const r = this.reg(name);
+      if (r.kind === 'R') this.registerR[r.index] = regs[name];
+      else this.registerF[r.index] = regs[name];
     });
     this.registerR[0] = 0;
-    this.finalRegisterR[0] = 0;
-    const initialR = this.registerR.slice();
-    const initialF = this.registerF.slice();
-    this.buildSchedule();
-    this.registerR = initialR;
-    this.registerF = initialF;
   }
 
   log(message) {
     this.logs.push({ cycle: this.cycle, message: message });
   }
 
-  buildSchedule() {
-    this.cache.reset();
-    this.dynamic = [];
-    this.predictorBits = 3;
-    this.branchMispredictions = 0;
-    this.flushes = 0;
+  /* ------------------------------------------------------------------ operands */
 
-    const availabilityR = new Array(32).fill(0);
-    const availabilityF = new Array(32).fill(0);
-    let previousId = 0;
-    let previousIf = 0;
-    let previousMemEnd = 0;
-    let wbPortCursor = 0;
-    let wbByDestR = new Array(32).fill(0);
-    let wbByDestF = new Array(32).fill(0);
-    let redirectIf = 0;
-    let pc = 0;
-    let uid = 1;
-    const workMemory = new Memory(this.config.memorySize);
-    workMemory.bytes.set(this.memory.bytes);
-
-    for (let guard = 0; guard < 10000; guard++) {
-      if (pc < 0 || pc >= this.instructions.length) break;
-      const ins = this.instructions[pc];
-      const iteration = (this.pcVisits[pc] || 0);
-      this.pcVisits[pc] = iteration + 1;
-
-      let ifCycle = Math.max(redirectIf, previousId + 1);
-      if (previousIf > 0) ifCycle = Math.max(ifCycle, previousId + 1);
-      redirectIf = 0;
-      const idCycle = Math.max(ifCycle + 1, previousId + 1);
-      let exStart = idCycle + 1;
-      let exLength = 1;
-
-      if (['ADD.D', 'SUB.D', 'MUL.D', 'DIV.D'].indexOf(ins.op) !== -1) {
-        exLength = this.config.latencies[ins.op];
-        const sources = [this.parser.parseRegister(ins.args[1], 'F'), this.parser.parseRegister(ins.args[2], 'F')];
-        exStart = Math.max(exStart, availabilityF[sources[0]] + 1, availabilityF[sources[1]] + 1);
-      } else if (['ADDI', 'DADDI', 'DADDUI', 'SUBI', 'DSUBI'].indexOf(ins.op) !== -1) {
-        exLength = ins.op.indexOf('SUB') !== -1 ? this.config.latencies.SUBI : this.config.latencies.ADDI;
-        const source = this.parser.parseRegister(ins.args[1], 'R');
-        exStart = Math.max(exStart, availabilityR[source] + 1);
-      } else if (ins.op === 'BEQ' || ins.op === 'BNE') {
-        exLength = this.config.latencies.BRANCH;
-        const sources = [this.parser.parseRegister(ins.args[0], 'R'), this.parser.parseRegister(ins.args[1], 'R')];
-        exStart = Math.max(exStart, availabilityR[sources[0]] + 1, availabilityR[sources[1]] + 1);
-      } else if (['LW', 'LD', 'L.D', 'L.S', 'SW', 'SD', 'S.D', 'S.S'].indexOf(ins.op) !== -1) {
-        exLength = ins.op.indexOf('S') === 0 || ins.op.indexOf('SW') === 0 || ins.op.indexOf('SD') === 0
-          ? this.config.latencies.STORE
-          : this.config.latencies.LOAD;
-        const address = this.parser.parseAddress(ins.args[1]);
-        const baseIndex = parseInt(address.base.slice(1), 10);
-        exStart = Math.max(exStart, availabilityR[baseIndex] + 1);
-        if (ins.op === 'S.D' || ins.op === 'S.S' || ins.op === 'SW' || ins.op === 'SD') {
-          const sourceKind = ins.op === 'S.D' || ins.op === 'S.S' ? 'F' : 'R';
-          const sourceIndex = this.parser.parseRegister(ins.args[0], sourceKind);
-          exStart = Math.max(exStart, sourceKind === 'F'
-            ? availabilityF[sourceIndex] + 1
-            : availabilityR[sourceIndex] + 1);
-        }
-      }
-
-      const exCycles = [];
-      for (let c = exStart; c < exStart + exLength; c++) exCycles.push(c);
-      const exEnd = exCycles[exCycles.length - 1];
-      let memCycles = [exEnd + 1];
-      let memStart = exEnd + 1;
-      let memEnd = exEnd + 1;
-      let memLatency = 1;
-      let cacheResultForRecord = null;
-
-      const isMemory = ['LW', 'LD', 'L.D', 'L.S', 'SW', 'SD', 'S.D', 'S.S'].indexOf(ins.op) !== -1;
-      if (isMemory) {
-        const addressOperand = this.parser.parseAddress(ins.args[1]);
-        const baseIndex = parseInt(addressOperand.base.slice(1), 10);
-        const baseValue = this.currentRegisterValue('R', baseIndex);
-        const address = baseValue + addressOperand.offset;
-        const size = ins.op === 'LW' || ins.op === 'SW' || ins.op === 'L.S' || ins.op === 'S.S' ? 4 : 8;
-
-        memStart = Math.max(exEnd + 1, previousMemEnd + 1);
-        memLatency = 1;
-
-        while (this.cache.clock < memStart - previousMemEnd - 1) this.cache.advanceCycle();
-        let cacheResult;
-        if (ins.op === 'LW' || ins.op === 'LD' || ins.op === 'L.D' || ins.op === 'L.S') {
-          cacheResult = this.cache.read(address, size);
-          cacheResultForRecord = cacheResult;
-        } else {
-          const sourceKind = ins.op === 'S.D' || ins.op === 'S.S' ? 'F' : 'R';
-          const sourceIndex = this.parser.parseRegister(ins.args[0], sourceKind);
-          const value = this.currentRegisterValue(sourceKind, sourceIndex);
-          let bytes = new Uint8Array(size);
-          const view = new DataView(bytes.buffer);
-          if (size === 4 && ins.op === 'S.S') view.setFloat32(0, value, true);
-          else if (size === 4) view.setUint32(0, value >>> 0, true);
-          else if (sourceKind === 'F') view.setFloat64(0, value, true);
-          else view.setBigInt64(0, BigInt(value), true);
-          cacheResult = this.cache.write(address, bytes);
-        }
-        memLatency = cacheResult.latency;
-        memEnd = memStart + memLatency - 1;
-        memCycles = [];
-        for (let c = memStart; c <= memEnd; c++) memCycles.push(c);
-        previousMemEnd = memEnd;
-      }
-
-      let wbCandidate = memEnd + 1;
-      const isFPDest = ['ADD.D', 'SUB.D', 'MUL.D', 'DIV.D', 'L.D', 'L.S'].indexOf(ins.op) !== -1;
-      const isRDest = ['ADDI', 'DADDI', 'DADDUI', 'SUBI', 'DSUBI', 'LW', 'LD'].indexOf(ins.op) !== -1;
-      let destKind = null;
-      let destIndex = null;
-      if (isFPDest) {
-        destKind = 'F';
-        destIndex = this.parser.parseRegister(ins.args[0], 'F');
-        wbCandidate = Math.max(wbCandidate, wbByDestF[destIndex] + 1);
-      } else if (isRDest) {
-        destKind = 'R';
-        destIndex = this.parser.parseRegister(ins.args[0], 'R');
-        if (destIndex !== 0) wbCandidate = Math.max(wbCandidate, wbByDestR[destIndex] + 1);
-      }
-      if (destKind) {
-        wbCandidate = Math.max(wbCandidate, wbPortCursor + 1);
-        wbPortCursor = wbCandidate;
-        if (destKind === 'R') wbByDestR[destIndex] = wbCandidate;
-        else wbByDestF[destIndex] = wbCandidate;
-        if (destKind === 'R') availabilityR[destIndex] = wbCandidate;
-        else availabilityF[destIndex] = wbCandidate;
-      }
-
-      const stallCycles = [];
-      for (let c = previousIf + 1; c < ifCycle; c++) stallCycles.push(c);
-      for (let c = ifCycle + 1; c < idCycle; c++) stallCycles.push(c);
-      for (let c = idCycle + 1; c < exStart; c++) stallCycles.push(c);
-
-      let address = null;
-      let addressSize = null;
-      let loadValue = null;
-      if (isMemory) {
-        const addressOperand = this.parser.parseAddress(ins.args[1]);
-        const baseIndex = parseInt(addressOperand.base.slice(1), 10);
-        address = this.currentRegisterValue('R', baseIndex) + addressOperand.offset;
-        addressSize = ins.op === 'LW' || ins.op === 'SW' || ins.op === 'L.S' || ins.op === 'S.S' ? 4 : 8;
-        if (ins.op === 'LW' || ins.op === 'LD' || ins.op === 'L.D' || ins.op === 'L.S') {
-          try {
-            if (cacheResultForRecord.bytes) {
-              const view = new DataView(cacheResultForRecord.bytes.buffer);
-              if (ins.op === 'LW') loadValue = view.getUint32(0, true);
-              else if (ins.op === 'LD') loadValue = Number(view.getBigInt64(0, true));
-              else if (ins.op === 'L.S') loadValue = view.getFloat32(0, true);
-              else loadValue = view.getFloat64(0, true);
-            }
-          } catch (error) {
-            throw new Error('Pipeline memory access on line ' + ins.line + ': ' + error.message);
-          }
-        } else {
-          const sourceKind = ins.op === 'S.D' || ins.op === 'S.S' ? 'F' : 'R';
-          const sourceIndex = this.parser.parseRegister(ins.args[0], sourceKind);
-          const value = this.currentRegisterValue(sourceKind, sourceIndex);
-          if (ins.op === 'S.S') workMemory.writeUInt32(address, new Float32Array([value])[0] | 0);
-          else if (ins.op === 'S.D') workMemory.writeDouble(address, value);
-          else if (ins.op === 'SD') workMemory.writeInt64(address, BigInt(value));
-          else workMemory.writeUInt32(address, value >>> 0);
-        }
-      }
-
-      let writeValue = null;
-      if (destKind) {
-        writeValue = loadValue !== null ? loadValue : this.executeValue(ins, destKind, destIndex);
-        if (destKind === 'R') this.finalRegisterR[destIndex] = writeValue;
-        else this.finalRegisterF[destIndex] = writeValue;
-      }
-
-      const record = {
-        uid: uid++, text: ins.text, pc: ins.pc, iteration: iteration,
-        IF: ifCycle, ID: idCycle, EX: exCycles, MEM: memCycles, WB: wbCandidate,
-        stallCycles: stallCycles, address: address, addressSize: addressSize,
-        writeValue: loadValue !== null && isMemory ? loadValue : writeValue,
-        destKind: destKind, destIndex: destIndex, op: ins.op, flushed: false, note: ''
-      };
-
-      if (ins.op === 'BEQ' || ins.op === 'BNE') {
-        const src1 = this.parser.parseRegister(ins.args[0], 'R');
-        const src2 = this.parser.parseRegister(ins.args[1], 'R');
-        const taken = ins.op === 'BEQ'
-          ? this.currentRegisterValue('R', src1) === this.currentRegisterValue('R', src2)
-          : this.currentRegisterValue('R', src1) !== this.currentRegisterValue('R', src2);
-        record.taken = taken;
-        record.predictedTaken = this.predictorBits >= 2;
-        if (taken) this.predictorBits = Math.min(3, this.predictorBits + 1);
-        else this.predictorBits = Math.max(0, this.predictorBits - 1);
-        record.note = 'Predicted ' + (record.predictedTaken ? 'taken' : 'not taken') +
-          ', resolved ' + (taken ? 'taken' : 'not taken');
-        if (record.predictedTaken !== taken) {
-          this.branchMispredictions++;
-          this.flushes++;
-          redirectIf = exEnd + 1;
-          record.note += ', mispredict';
-          pc = taken ? ins.target : ins.pc + 1;
-        } else {
-          redirectIf = 0;
-          pc = taken ? ins.target : ins.pc + 1;
-        }
-      } else {
-        pc++;
-      }
-
-      this.dynamic.push(record);
-      previousId = idCycle;
-      previousIf = ifCycle;
-      redirectIf = Math.max(redirectIf, 0);
+  reg(arg, expectedKind) {
+    const match = /^\s*([RF])(\d+)\s*$/i.exec(String(arg));
+    if (!match) throw new Error('Invalid register name "' + arg + '".');
+    const kind = match[1].toUpperCase();
+    const index = parseInt(match[2], 10);
+    if (index < 0 || index > 31) throw new Error('Register index out of range: "' + arg + '".');
+    if (expectedKind && kind !== expectedKind) {
+      throw new Error('Expected an ' + expectedKind + ' register but found "' + arg + '".');
     }
+    return { kind: kind, index: index };
+  }
 
-    this.registerR[0] = 0;
-    this.registerF[0] = 0;
-    this.finalRegisterR[0] = 0;
-    this.finalRegisterF[0] = 0;
-    this.cache.reset();
-    this.totalCycles = this.dynamic.reduce((max, record) => {
-      const lastStage = record.WB || record.MEM[record.MEM.length - 1];
-      return Math.max(max, lastStage);
-    }, 0);
+  address(arg) {
+    const match = /^\s*(-?\d+)?\s*\(\s*([RF]\d+)\s*\)\s*$/i.exec(String(arg));
+    if (!match) throw new Error('Invalid memory operand "' + arg + '" (expected offset(Rn)).');
+    return { offset: match[1] ? parseInt(match[1], 10) : 0, base: this.reg(match[2], 'R') };
+  }
+
+  immediate(arg) {
+    const value = Number(String(arg).trim().replace(/^#/, ''));
+    if (!Number.isFinite(value)) throw new Error('Invalid immediate "' + arg + '".');
+    return value;
+  }
+
+  decode(ins) {
+    const op = String(ins.op).toUpperCase();
+    const info = Pipeline.OPCODES[op];
+    if (!info) throw new Error('Unsupported instruction "' + ins.op + '" on line ' + ins.line + '.');
+    const a = ins.args || [];
+    const use = (r, when) => ({ kind: r.kind, index: r.index, when: when });
+    const d = { op: op, info: info, cls: info.cls, srcs: [], dest: null };
+
+    switch (info.cls) {
+      case 'alu':
+        d.dest = this.reg(a[0], 'R');
+        d.srcs = [use(this.reg(a[1], 'R'), 'EX'), use(this.reg(a[2], 'R'), 'EX')];
+        break;
+      case 'alui':
+        d.dest = this.reg(a[0], 'R');
+        d.srcs = [use(this.reg(a[1], 'R'), 'EX')];
+        d.imm = this.immediate(a[2]);
+        break;
+      case 'load': {
+        d.dest = this.reg(a[0], info.kind);
+        const mem = this.address(a[1]);
+        d.base = mem.base;
+        d.offset = mem.offset;
+        d.srcs = [use(mem.base, 'EX')];
+        break;
+      }
+      case 'store': {
+        // Accepts both "SD R1, 0(R2)" and "SD 0(R2), R1" (both forms appear in the assignment).
+        const memArg = a.findIndex((x) => /\(/.test(String(x)));
+        if (memArg === -1) throw new Error('Missing memory operand on line ' + ins.line + '.');
+        const mem = this.address(a[memArg]);
+        d.base = mem.base;
+        d.offset = mem.offset;
+        d.data = this.reg(a[memArg === 0 ? 1 : 0], info.kind);
+        d.srcs = [use(mem.base, 'EX'), use(d.data, 'MEM')];
+        break;
+      }
+      case 'branch':
+        d.srcs = [use(this.reg(a[0], 'R'), 'BR'), use(this.reg(a[1], 'R'), 'BR')];
+        d.label = a[2];
+        break;
+      case 'branchz':
+        d.srcs = [use(this.reg(a[0], 'R'), 'BR')];
+        d.label = a[1];
+        break;
+      case 'fp':
+        d.dest = this.reg(a[0], 'F');
+        d.srcs = [use(this.reg(a[1], 'F'), 'EX'), use(this.reg(a[2], 'F'), 'EX')];
+        break;
+      default:
+        break; // NOP / "..."
+    }
+    return d;
+  }
+
+  resolveTarget(ins, label) {
+    if (typeof ins.target === 'number') return ins.target;
+    const name = String(label === undefined ? '' : label).trim();
+    if (/^-?\d+$/.test(name)) return parseInt(name, 10);
+    const wanted = name.toLowerCase();
+    for (let i = 0; i < this.instructions.length; i++) {
+      const candidate = this.instructions[i];
+      const labels = [].concat(candidate.label || [], candidate.labels || []).map((x) => String(x).toLowerCase());
+      if (labels.indexOf(wanted) !== -1) return i;
+      const inline = /^\s*([A-Za-z_]\w*)\s*:/.exec(candidate.text || '');
+      if (inline && inline[1].toLowerCase() === wanted) return i;
+    }
+    throw new Error('Unknown branch label "' + name + '" on line ' + ins.line + '.');
   }
 
   currentRegisterValue(kind, index) {
@@ -285,29 +220,346 @@ class Pipeline {
     return this.finalRegisterF[index];
   }
 
-  executeValue(ins, destKind, destIndex) {
-    if (['LW', 'LD', 'L.D', 'L.S'].indexOf(ins.op) !== -1) return null;
-    if (ins.op === 'ADDI' || ins.op === 'DADDI' || ins.op === 'DADDUI') {
-      const src = this.parser.parseRegister(ins.args[1], 'R');
-      return this.currentRegisterValue('R', src) + this.parser.parseImmediate(ins.args[2]);
-    }
-    if (ins.op === 'SUBI' || ins.op === 'DSUBI') {
-      const src = this.parser.parseRegister(ins.args[1], 'R');
-      return this.currentRegisterValue('R', src) - this.parser.parseImmediate(ins.args[2]);
-    }
-    if (['ADD.D', 'SUB.D', 'MUL.D', 'DIV.D'].indexOf(ins.op) !== -1) {
-      const src1 = this.parser.parseRegister(ins.args[1], 'F');
-      const src2 = this.parser.parseRegister(ins.args[2], 'F');
-      const a = this.currentRegisterValue('F', src1);
-      const b = this.currentRegisterValue('F', src2);
-      if (ins.op === 'ADD.D') return a + b;
-      if (ins.op === 'SUB.D') return a - b;
-      if (ins.op === 'MUL.D') return a * b;
-      if (b === 0) return Infinity;
-      return a / b;
-    }
-    return null;
+  decodeBytes(bytes, op) {
+    if (!bytes) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (op === 'LW') return view.getUint32(0, true);
+    if (op === 'LD') return Number(view.getBigInt64(0, true));
+    if (op === 'L.S') return view.getFloat32(0, true);
+    return view.getFloat64(0, true);
   }
+
+  encodeBytes(value, op, size) {
+    const bytes = new Uint8Array(size);
+    const view = new DataView(bytes.buffer);
+    if (op === 'S.S') view.setFloat32(0, value, true);
+    else if (op === 'SW') view.setUint32(0, value >>> 0, true);
+    else if (op === 'S.D') view.setFloat64(0, value, true);
+    else view.setBigInt64(0, BigInt(Math.trunc(value)), true);
+    return bytes;
+  }
+
+  /* ------------------------------------------------------------------ scheduling */
+
+  buildSchedule() {
+    const opt = this.options;
+    const forwarding = !!opt.forwarding;
+    const resolveInID = opt.branchResolveStage === 'ID';
+
+    this.cache.reset();
+    this.dynamic = [];
+    this.hazards = [];
+    this.pcVisits = {};
+    this.predictorBits = 3;
+    this.branchMispredictions = 0;
+    this.flushes = 0;
+    this.error = null;
+    this.finalRegisterR = this.registerR.slice();
+    this.finalRegisterF = this.registerF.slice();
+
+    const readyAt = { R: new Array(32).fill(0), F: new Array(32).fill(0) };
+    const wbAt = { R: new Array(32).fill(0), F: new Array(32).fill(0) };
+    const lastWriter = { R: new Array(32).fill(null), F: new Array(32).fill(null) };
+    const wbPortUsed = new Set();
+    const unitFreeAt = {};
+    let prevIF = 0;
+    let prevID = 0;
+    let prevEX = 0;
+    let lastIntMemEnd = 0;
+    let fetchAt = 0;
+    let pc = 0;
+    let uid = 1;
+    let guard = 0;
+
+    for (; guard < 10000; guard++) {
+      if (pc < 0 || pc >= this.instructions.length) break;
+      const ins = this.instructions[pc];
+      const d = this.decode(ins);
+      const cls = d.cls;
+      const iteration = this.pcVisits[pc] || 0;
+      this.pcVisits[pc] = iteration + 1;
+
+      // ---- data hazards (RAW)
+      let idMin = 0;
+      let exMin = 0;
+      d.srcs.forEach((s) => {
+        if (s.kind === 'R' && s.index === 0) return;
+        if (!forwarding) {
+          idMin = Math.max(idMin, wbAt[s.kind][s.index]);
+          return;
+        }
+        const ready = readyAt[s.kind][s.index];
+        if (s.when === 'BR' && resolveInID) idMin = Math.max(idMin, ready + 1);
+        else if (s.when === 'MEM') exMin = Math.max(exMin, ready);
+        else exMin = Math.max(exMin, ready + 1);
+      });
+
+      // ---- IF / ID / EX
+      const ifCycle = Math.max(prevIF + 1, prevID, fetchAt);
+      const idCycle = Math.max(ifCycle + 1, prevEX, idMin);
+      let exStart = Math.max(idCycle + 1, exMin);
+      let exLength = 1;
+      let exLabels = ['EX'];
+      if (cls === 'fp') {
+        const unit = d.info.unit;
+        exLength = this.fpLatency(d.op);
+        if (!opt.fpPipelined[unit]) exStart = Math.max(exStart, unitFreeAt[unit] || 0);
+        exLabels = [];
+        for (let k = 1; k <= exLength; k++) exLabels.push(Pipeline.FP_STAGE_PREFIX[unit] + k);
+      }
+      const exCycles = [];
+      for (let c = exStart; c < exStart + exLength; c++) exCycles.push(c);
+      const exEnd = exStart + exLength - 1;
+      if (cls === 'fp' && !opt.fpPipelined[d.info.unit]) unitFreeAt[d.info.unit] = exEnd + 1;
+
+      // ---- functional execution (program order)
+      let address = null;
+      let size = null;
+      let loadValue = null;
+      let storeValue = null;
+      let cacheResult = null;
+      if (cls === 'load' || cls === 'store') {
+        address = this.currentRegisterValue('R', d.base.index) + d.offset;
+        size = d.info.size;
+        try {
+          if (cls === 'load') {
+            cacheResult = this.cache.read(address, size);
+            loadValue = this.decodeBytes(cacheResult && cacheResult.bytes, d.op);
+          } else {
+            storeValue = this.currentRegisterValue(d.data.kind, d.data.index);
+            cacheResult = this.cache.write(address, this.encodeBytes(storeValue, d.op, size));
+          }
+        } catch (error) {
+          throw new Error('Pipeline memory access on line ' + ins.line + ': ' + error.message);
+        }
+      }
+
+      let writeValue = null;
+      if (d.dest) {
+        if (cls === 'load') writeValue = loadValue;
+        else if (cls === 'alu') {
+          writeValue = d.info.fn(this.currentRegisterValue('R', d.srcs[0].index), this.currentRegisterValue('R', d.srcs[1].index));
+        } else if (cls === 'alui') {
+          writeValue = d.info.fn(this.currentRegisterValue('R', d.srcs[0].index), d.imm);
+        } else if (cls === 'fp') {
+          writeValue = d.info.fn(this.currentRegisterValue('F', d.srcs[0].index), this.currentRegisterValue('F', d.srcs[1].index));
+        }
+      }
+
+      // ---- MEM (FP results bypass the memory port, like Exercise 2 cycle 10)
+      let memStart = exEnd + 1;
+      if (cls !== 'fp') memStart = Math.max(memStart, lastIntMemEnd + 1);
+      let memLength = 1;
+      if (!opt.idealMemory && cacheResult && cacheResult.latency > 1) memLength = cacheResult.latency;
+      const memEnd = memStart + memLength - 1;
+      const memCycles = [];
+      for (let c = memStart; c <= memEnd; c++) memCycles.push(c);
+      if (cls !== 'fp') lastIntMemEnd = memEnd;
+
+      // ---- WB
+      let wbCycle = memEnd + 1;
+      const writesRegister = d.dest && !(d.dest.kind === 'R' && d.dest.index === 0);
+      let wawWith = null;
+      if (writesRegister) {
+        const previous = lastWriter[d.dest.kind][d.dest.index];
+        if (opt.wbConflict === 'stall') {
+          if (previous) wbCycle = Math.max(wbCycle, previous.WB + 1);
+          while (wbPortUsed.has(wbCycle)) wbCycle++;
+        } else if (previous && wbCycle <= previous.WB) {
+          wawWith = previous;
+        }
+        wbPortUsed.add(wbCycle);
+        readyAt[d.dest.kind][d.dest.index] = cls === 'load' ? memEnd : exEnd;
+        wbAt[d.dest.kind][d.dest.index] = wbCycle;
+        if (d.dest.kind === 'R') this.finalRegisterR[d.dest.index] = writeValue;
+        else this.finalRegisterF[d.dest.index] = writeValue;
+      }
+
+      const stallCycles = [];
+      for (let c = ifCycle + 1; c < idCycle; c++) stallCycles.push(c);
+      for (let c = idCycle + 1; c < exStart; c++) stallCycles.push(c);
+      for (let c = exEnd + 1; c < memStart; c++) stallCycles.push(c);
+      for (let c = memEnd + 1; c < wbCycle; c++) stallCycles.push(c);
+
+      const record = {
+        uid: uid++, text: ins.text, pc: pc, iteration: iteration,
+        IF: ifCycle, ID: idCycle, EX: exCycles, exLabels: exLabels, MEM: memCycles, WB: wbCycle,
+        stallCycles: stallCycles, address: address, addressSize: size,
+        writeValue: writeValue, storeValue: storeValue,
+        destKind: d.dest ? d.dest.kind : null, destIndex: d.dest ? d.dest.index : null,
+        op: d.op, flushed: false, note: ''
+      };
+      if (writesRegister) lastWriter[d.dest.kind][d.dest.index] = record;
+
+      if (wawWith) {
+        const regName = d.dest.kind + d.dest.index;
+        this.hazards.push({
+          type: 'WAW', cycle: wbCycle, uids: [wawWith.uid, record.uid],
+          message: 'WAW hazard on ' + regName + ': "' + record.text + '" writes back in cycle ' + wbCycle +
+            (wbCycle === wawWith.WB ? ', the same cycle as' : ', before') + ' the earlier "' + wawWith.text + '".'
+        });
+        record.note = this.appendNote(record.note, 'WAW on ' + regName + ' with "' + wawWith.text + '"');
+      }
+
+      // ---- control hazards
+      const extra = [];
+      let nextPc = pc + 1;
+      fetchAt = 0;
+      if (cls === 'branch' || cls === 'branchz') {
+        const a = this.currentRegisterValue('R', d.srcs[0].index);
+        const b = cls === 'branch' ? this.currentRegisterValue('R', d.srcs[1].index) : 0;
+        const taken = d.info.cond(a, b);
+        const target = this.resolveTarget(ins, d.label);
+        const resolveEnd = resolveInID ? idCycle : exEnd;
+        record.taken = taken;
+        record.target = target;
+        record.resolvedIn = resolveEnd;
+        nextPc = taken ? target : pc + 1;
+
+        if (opt.branchPolicy === 'stall') {
+          fetchAt = resolveEnd + 1;
+          record.note = this.appendNote(record.note, 'Fetch stalled until resolved in cycle ' + resolveEnd +
+            ' (' + (taken ? 'taken' : 'not taken') + ')');
+        } else {
+          let predicted;
+          if (opt.branchPolicy === 'predict-taken') predicted = true;
+          else if (opt.branchPolicy === 'predict-not-taken') predicted = false;
+          else {
+            predicted = this.predictorBits >= 2;
+            this.predictorBits = taken ? Math.min(3, this.predictorBits + 1) : Math.max(0, this.predictorBits - 1);
+          }
+          record.predictedTaken = predicted;
+          let note = 'Predicted ' + (predicted ? 'taken' : 'not taken') + ', resolved ' +
+            (taken ? 'taken' : 'not taken') + ' in cycle ' + resolveEnd;
+          if (predicted !== taken) {
+            this.branchMispredictions++;
+            this.flushes++;
+            note += ', mispredict -> flush';
+            // Wrong-path fetches: one while the branch is in ID, one more if it resolves in EX.
+            const wrongCycles = [idCycle];
+            if (!resolveInID && exStart > idCycle && exStart <= resolveEnd) wrongCycles.push(exStart);
+            let wrongPc = predicted ? target : pc + 1;
+            wrongCycles.forEach((cycle) => {
+              const wrongIns = this.instructions[wrongPc];
+              extra.push({
+                uid: uid++, text: wrongIns ? wrongIns.text : '(incorrect instruction)', pc: wrongPc, iteration: null,
+                IF: cycle, ID: null, EX: [], exLabels: [], MEM: [], WB: null, stallCycles: [],
+                address: null, addressSize: null, writeValue: null, storeValue: null,
+                destKind: null, destIndex: null, op: wrongIns ? String(wrongIns.op).toUpperCase() : 'NOP',
+                flushed: true, flushedAt: resolveEnd + 1,
+                note: 'Wrong-path fetch, squashed when "' + ins.text + '" resolved in cycle ' + resolveEnd
+              });
+              wrongPc++;
+            });
+            fetchAt = resolveEnd + 1;
+          }
+          record.note = this.appendNote(record.note, note);
+        }
+      }
+
+      this.dynamic.push(record);
+      extra.forEach((r) => this.dynamic.push(r));
+      prevIF = ifCycle;
+      prevID = idCycle;
+      prevEX = exStart;
+      pc = nextPc;
+    }
+
+    if (guard >= 10000 && pc >= 0 && pc < this.instructions.length) {
+      this.error = 'Stopped after 10000 dynamic instructions (possible infinite loop).';
+    }
+
+    // ---- structural hazard: several register writes in the same WB cycle (Exercise 2, cycle 11)
+    const writersByCycle = new Map();
+    this.dynamic.forEach((r) => {
+      if (r.flushed || !r.destKind || (r.destKind === 'R' && r.destIndex === 0)) return;
+      if (!writersByCycle.has(r.WB)) writersByCycle.set(r.WB, []);
+      writersByCycle.get(r.WB).push(r);
+    });
+    writersByCycle.forEach((list, cycle) => {
+      if (list.length < 2) return;
+      this.hazards.push({
+        type: 'structural', cycle: cycle, uids: list.map((r) => r.uid),
+        message: 'Structural hazard in cycle ' + cycle + ': ' + list.length + ' instructions (' +
+          list.map((r) => r.text).join(', ') + ') write back to the register file at the same time.'
+      });
+      list.forEach((r) => { r.note = this.appendNote(r.note, 'WB port conflict in cycle ' + cycle); });
+    });
+    this.hazards.sort((x, y) => x.cycle - y.cycle);
+
+    this.registerR[0] = 0;
+    this.finalRegisterR[0] = 0;
+    this.cache.reset();
+    this.totalCycles = this.dynamic.reduce((max, r) => {
+      return Math.max(max, r.flushed ? r.flushedAt : r.WB);
+    }, 0);
+  }
+
+  appendNote(note, text) {
+    return note ? note + '; ' + text : text;
+  }
+
+  /* ------------------------------------------------------------------ analysis helpers */
+
+  /* Exercise 1A: RAW dependencies inside the loop body (nearest earlier writer). */
+  listDependencies() {
+    const decoded = this.instructions.map((ins) => this.decode(ins));
+    const deps = [];
+    decoded.forEach((d, i) => {
+      const seen = {};
+      d.srcs.forEach((s) => {
+        const name = s.kind + s.index;
+        if ((s.kind === 'R' && s.index === 0) || seen[name]) return;
+        seen[name] = true;
+        for (let j = i - 1; j >= 0; j--) {
+          const w = decoded[j].dest;
+          if (w && w.kind === s.kind && w.index === s.index) {
+            deps.push({
+              consumer: i, producer: j, register: name,
+              text: name + ' in ' + d.op + ' depends on ' + name + ' from ' + decoded[j].op + ' before'
+            });
+            break;
+          }
+        }
+      });
+    });
+    return deps;
+  }
+
+  /* Text timing diagram in the style of the assignment (F D X M W, s = stall, M1..M7 / A1..A4). */
+  timingTable(options) {
+    const o = options || {};
+    const from = o.from || 0;
+    const rows = this.dynamic.slice(from, from + (o.count || 12));
+    if (!rows.length) return '';
+    const cellsOf = (r) => {
+      const cells = {};
+      cells[r.IF] = 'F';
+      if (r.flushed) return cells;
+      r.stallCycles.forEach((c) => { cells[c] = 's'; });
+      cells[r.ID] = 'D';
+      r.EX.forEach((c, i) => { cells[c] = r.exLabels[i] === 'EX' ? 'X' : r.exLabels[i]; });
+      r.MEM.forEach((c) => { cells[c] = 'M'; });
+      cells[r.WB] = 'W';
+      return cells;
+    };
+    const maps = rows.map(cellsOf);
+    const names = rows.map((r) => (r.flushed ? '(flushed) ' : '') + r.text);
+    const first = Math.min.apply(null, rows.map((r) => r.IF));
+    const last = Math.max.apply(null, maps.map((m) => Math.max.apply(null, Object.keys(m).map(Number))));
+    const nameWidth = Math.max.apply(null, names.map((n) => n.length)) + 2;
+    let header = ''.padEnd(nameWidth);
+    for (let c = first; c <= last; c++) header += String(c).padEnd(4);
+    const lines = [header.trimEnd()];
+    rows.forEach((r, i) => {
+      let line = names[i].padEnd(nameWidth);
+      for (let c = first; c <= last; c++) line += (maps[i][c] || '').padEnd(4);
+      lines.push(line.trimEnd());
+    });
+    return lines.join('\n');
+  }
+
+  /* ------------------------------------------------------------------ cycle stepping */
 
   snapshot() {
     return {
@@ -315,12 +567,14 @@ class Pipeline {
       registerR: this.registerR.slice(),
       registerF: this.registerF.slice(),
       dynamic: JSON.parse(JSON.stringify(this.dynamic)),
+      hazards: this.hazards.slice(),
       cache: this.cache.getSnapshot(),
       memory: this.memory.snapshot(),
       predictorBits: this.predictorBits,
       logs: this.logs.slice(),
       branchMispredictions: this.branchMispredictions,
-      flushes: this.flushes
+      flushes: this.flushes,
+      options: JSON.parse(JSON.stringify(this.options))
     };
   }
 
@@ -330,42 +584,30 @@ class Pipeline {
     this.logs = [];
 
     this.dynamic.forEach((record) => {
-      if (record.MEM.indexOf(this.cycle) !== -1) {
-        const ins = this.instructions[record.pc];
-        if (!ins) return;
-        const isMemory = ['LW', 'LD', 'L.D', 'L.S', 'SW', 'SD', 'S.D', 'S.S'].indexOf(ins.op) !== -1;
-        if (!isMemory) return;
-        if (record.MEM[0] === this.cycle) {
-          if (['SW', 'SD', 'S.D', 'S.S'].indexOf(ins.op) !== -1) {
-            const sourceKind = ins.op === 'S.D' || ins.op === 'S.S' ? 'F' : 'R';
-            const sourceIndex = this.parser.parseRegister(ins.args[0], sourceKind);
-            const value = sourceKind === 'R' ? this.registerR[sourceIndex] : this.registerF[sourceIndex];
-            let bytes = new Uint8Array(record.addressSize);
-            const view = new DataView(bytes.buffer);
-            if (record.addressSize === 4 && ins.op === 'S.S') view.setFloat32(0, value, true);
-            else if (record.addressSize === 4) view.setUint32(0, value >>> 0, true);
-            else if (sourceKind === 'F') view.setFloat64(0, value, true);
-            else view.setBigInt64(0, BigInt(value), true);
-            this.cache.write(record.address, bytes);
-            this.log('Store memory access at address ' + record.address);
-          } else {
-            const result = this.cache.read(record.address, record.addressSize);
-            if (result.bytes) {
-              const view = new DataView(result.bytes.buffer);
-              if (record.addressSize === 4 && ins.op === 'L.S') record.writeValue = view.getFloat32(0, true);
-              else if (record.addressSize === 4) record.writeValue = view.getUint32(0, true);
-              else if (ins.op === 'LD') record.writeValue = Number(view.getBigInt64(0, true));
-              else record.writeValue = view.getFloat64(0, true);
-            }
-            this.log((result.hit ? 'Cache HIT' : 'Cache MISS') + ' at address ' + record.address);
-          }
+      if (record.flushed) {
+        if (record.flushedAt === this.cycle) this.log('Flushed wrong-path instruction "' + record.text + '"');
+        return;
+      }
+      const info = Pipeline.OPCODES[record.op];
+      if (info && record.MEM[0] === this.cycle) {
+        if (info.cls === 'store') {
+          this.cache.write(record.address, this.encodeBytes(record.storeValue, record.op, record.addressSize));
+          this.log('Store memory access at address ' + record.address);
+        } else if (info.cls === 'load') {
+          const result = this.cache.read(record.address, record.addressSize);
+          const value = this.decodeBytes(result && result.bytes, record.op);
+          if (value !== null) record.writeValue = value;
+          this.log((result && result.hit ? 'Cache HIT' : 'Cache MISS') + ' at address ' + record.address);
         }
       }
       if (record.WB === this.cycle && record.destKind) {
         if (record.destKind === 'R' && record.destIndex !== 0) this.registerR[record.destIndex] = record.writeValue;
         if (record.destKind === 'F') this.registerF[record.destIndex] = record.writeValue;
       }
+      if (record.resolvedIn === this.cycle) this.log('"' + record.text + '": ' + record.note);
     });
+
+    this.hazards.forEach((h) => { if (h.cycle === this.cycle) this.log(h.message); });
 
     this.registerR[0] = 0;
     this.cache.advanceCycle();
@@ -382,3 +624,59 @@ class Pipeline {
     return this.snapshot();
   }
 }
+
+Pipeline.DEFAULTS = {
+  forwarding: true,                 // full forwarding / bypassing
+  branchPolicy: 'predict-not-taken', // 'stall' | 'predict-not-taken' | 'predict-taken' | 'dynamic' (2-bit)
+  branchResolveStage: 'ID',          // where the branch outcome is known: 'ID' or 'EX'
+  wbConflict: 'detect',              // 'detect' = report WB-port conflicts (Exercise 2); 'stall' = one write port
+  idealMemory: true,                 // MEM always takes 1 cycle; false = use the cache's latency
+  fpLatencies: {},                   // e.g. { 'MUL.D': 7, 'ADD.D': 4 }; falls back to config.latencies
+  fpPipelined: { ADD: true, MUL: true, DIV: false }
+};
+
+Pipeline.FP_DEFAULT_LATENCY = { 'ADD.D': 4, 'SUB.D': 4, 'MUL.D': 7, 'DIV.D': 24 };
+Pipeline.FP_STAGE_PREFIX = { ADD: 'A', MUL: 'M', DIV: 'DIV' };
+
+Pipeline.PRESETS = {
+  ex1b: { forwarding: false, branchPolicy: 'stall', branchResolveStage: 'EX' },
+  ex1c: { forwarding: true, branchPolicy: 'predict-not-taken', branchResolveStage: 'ID' },
+  ex1d: { forwarding: true, branchPolicy: 'predict-taken', branchResolveStage: 'ID' },
+  ex2: {
+    forwarding: true, branchPolicy: 'predict-not-taken', branchResolveStage: 'ID', wbConflict: 'detect',
+    fpLatencies: { 'ADD.D': 4, 'SUB.D': 4, 'MUL.D': 7, 'DIV.D': 24 }
+  }
+};
+
+Pipeline.OPCODES = (() => {
+  const table = {};
+  const add = (names, info) => names.forEach((name) => { table[name] = Object.assign({ op: name }, info); });
+  add(['NOP', '...'], { cls: 'nop' });
+  add(['DADD', 'DADDU', 'ADD', 'ADDU'], { cls: 'alu', fn: (a, b) => a + b });
+  add(['DSUB', 'DSUBU', 'SUB', 'SUBU'], { cls: 'alu', fn: (a, b) => a - b });
+  add(['AND'], { cls: 'alu', fn: (a, b) => a & b });
+  add(['OR'], { cls: 'alu', fn: (a, b) => a | b });
+  add(['XOR'], { cls: 'alu', fn: (a, b) => a ^ b });
+  add(['SLT'], { cls: 'alu', fn: (a, b) => (a < b ? 1 : 0) });
+  add(['DADDI', 'DADDIU', 'DADDUI', 'ADDI', 'ADDIU'], { cls: 'alui', fn: (a, b) => a + b });
+  add(['SUBI', 'DSUBI'], { cls: 'alui', fn: (a, b) => a - b });
+  add(['ANDI'], { cls: 'alui', fn: (a, b) => a & b });
+  add(['ORI'], { cls: 'alui', fn: (a, b) => a | b });
+  add(['LD'], { cls: 'load', size: 8, kind: 'R' });
+  add(['LW'], { cls: 'load', size: 4, kind: 'R' });
+  add(['L.D'], { cls: 'load', size: 8, kind: 'F' });
+  add(['L.S'], { cls: 'load', size: 4, kind: 'F' });
+  add(['SD'], { cls: 'store', size: 8, kind: 'R' });
+  add(['SW'], { cls: 'store', size: 4, kind: 'R' });
+  add(['S.D'], { cls: 'store', size: 8, kind: 'F' });
+  add(['S.S'], { cls: 'store', size: 4, kind: 'F' });
+  add(['BEQ'], { cls: 'branch', cond: (a, b) => a === b });
+  add(['BNE'], { cls: 'branch', cond: (a, b) => a !== b });
+  add(['BEQZ'], { cls: 'branchz', cond: (a) => a === 0 });
+  add(['BNEZ'], { cls: 'branchz', cond: (a) => a !== 0 });
+  add(['ADD.D'], { cls: 'fp', unit: 'ADD', fn: (a, b) => a + b });
+  add(['SUB.D'], { cls: 'fp', unit: 'ADD', fn: (a, b) => a - b });
+  add(['MUL.D'], { cls: 'fp', unit: 'MUL', fn: (a, b) => a * b });
+  add(['DIV.D'], { cls: 'fp', unit: 'DIV', fn: (a, b) => (b === 0 ? Infinity : a / b) });
+  return table;
+})();
