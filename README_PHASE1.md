@@ -17,7 +17,7 @@ This phase creates the basic building blocks used by the later Tomasulo and pipe
 Important fields:
 
 - `latencies`: execution latency for each instruction category.
-- `rsSizes`: reservation-station, buffer and queue sizes.
+- `rsSizes`: reservation-station and buffer sizes.
 - `cacheSize`: total data-cache size in bytes.
 - `blockSize`: number of bytes in one cache block.
 - `hitLatency`: cycles for a cache hit.
@@ -31,7 +31,7 @@ Important fields:
 This method checks:
 
 - every latency is an integer of at least 1;
-- every station/buffer/queue size is at least 1;
+- every station/buffer size is at least 1;
 - block size is at least 8 and a power of two;
 - cache size is a multiple of block size;
 - memory size is a multiple of block size.
@@ -138,7 +138,7 @@ Little-endian byte order is used consistently.
 Ensures that:
 
 - address is a non-negative integer;
-- access size is valid; 
+- access size is valid;
 - `address + size` does not extend past the memory boundary.
 
 ### `checkAlignment(address, size)`

@@ -30,6 +30,8 @@ class Tomasulo {
     this.predictorBits = 3;
     this.branchMispredictions = 0;
     this.flushes = 0;
+    this.instructions.forEach((ins, pc) => this.queue.push(this.makeQueueEntry(pc)));
+    this.pc = this.queue.length ? this.queue[0].pc : 0;
 
     this.fpAdd = this.makeStations('FPADD', 'Add', this.config.rsSizes.fpAdd);
     this.fpMul = this.makeStations('FPMUL', 'Mult', this.config.rsSizes.fpMul);
@@ -50,6 +52,22 @@ class Tomasulo {
       });
     }
     return stations;
+  }
+
+  makeQueueEntry(pc) {
+    const ins = this.instructions[pc];
+    const entry = { ins: ins, pc: pc, fetchOrder: this.nextFetchOrder++ };
+    this.pcVisits[pc] = (this.pcVisits[pc] || 0) + 1;
+    entry.iteration = this.pcVisits[pc] - 1;
+    return entry;
+  }
+
+  makeQueueFrom(pc) {
+    const entries = [];
+    for (let index = pc; index < this.instructions.length; index++) {
+      entries.push(this.makeQueueEntry(index));
+    }
+    return entries;
   }
 
   preloadRegisters(regs) {
@@ -96,7 +114,7 @@ class Tomasulo {
   }
 
   isTerminated() {
-    return this.pc >= this.instructions.length && this.queue.length === 0 && this.allStationsFree();
+    return this.queue.length === 0 && this.allStationsFree();
   }
 
   step() {
@@ -171,11 +189,6 @@ class Tomasulo {
         station.Vj = value;
         station.Qj = null;
         station.valueReadyCycle = this.cycle;
-        if (station.group === 'LOAD' || station.group === 'STORE') {
-          station.baseValue = value;
-          station.baseReady = true;
-          station.state = station.group === 'LOAD' ? 'ADDRESS' : 'ADDRESS';
-        }
       }
       if (station.Qk === tag) {
         station.Vk = value;
@@ -210,7 +223,6 @@ class Tomasulo {
       });
     });
 
-    this.startAddressCalculations();
     this.startMemoryOperations();
   }
 
@@ -230,32 +242,6 @@ class Tomasulo {
     return this.config.latencies.BRANCH;
   }
 
-  startAddressCalculations() {
-    let loadStarted = false;
-    this.loadBuffers.slice().sort((a, b) => a.uid - b.uid).forEach((station) => {
-      if (loadStarted || !station.busy || station.state !== 'ADDRESS') return;
-      if (station.baseReady !== true) return;
-      station.address = station.baseValue + station.offset;
-      station.remaining = this.config.latencies.LOAD;
-      station.state = 'ADDRESS_EXEC';
-      station.execStart = this.cycle;
-      station.addressSize = this.memorySizeFor(station.op);
-      loadStarted = true;
-    });
-
-    let storeStarted = false;
-    this.storeBuffers.slice().sort((a, b) => a.uid - b.uid).forEach((station) => {
-      if (storeStarted || !station.busy || station.state !== 'ADDRESS') return;
-      if (station.baseReady !== true) return;
-      station.address = station.baseValue + station.offset;
-      station.remaining = this.config.latencies.STORE;
-      station.state = 'ADDRESS_EXEC';
-      station.execStart = this.cycle;
-      station.addressSize = this.memorySizeFor(station.op);
-      storeStarted = true;
-    });
-  }
-
   memorySizeFor(op) {
     return (op === 'LW' || op === 'SW' || op === 'L.S' || op === 'S.S') ? 4 : 8;
   }
@@ -268,7 +254,6 @@ class Tomasulo {
         this.log('Wrong-path wait: load ' + station.uid + ' is blocked by an unresolved older branch');
         return;
       }
-      if (!this.loadAddressAllowed(station)) return;
       try {
         station.address = this.checkAddress(station.address, station.addressSize);
       } catch (error) {
@@ -278,7 +263,10 @@ class Tomasulo {
       const cacheResult = this.cache.read(station.address, station.addressSize);
       station.remaining = cacheResult.latency;
       station.state = 'MEM';
+      station.execStart = this.cycle;
       station.note = cacheResult.hit ? 'HIT' : 'MISS';
+      const record = this.dynamic.find((item) => item.uid === station.uid);
+      if (record) record.execStart = this.cycle;
       if (cacheResult.bytes) {
         const view = new DataView(cacheResult.bytes.buffer);
         if (station.addressSize === 4 && station.op === 'L.S') station.loadValue = view.getFloat32(0, true);
@@ -298,7 +286,7 @@ class Tomasulo {
         this.log('Wrong-path wait: store ' + station.uid + ' is blocked by an unresolved older branch');
         return;
       }
-      if (!station.dataReady || !this.storeAddressAllowed(station)) return;
+      if (!station.dataReady) return;
       let bytes;
       try {
         station.address = this.checkAddress(station.address, station.addressSize);
@@ -320,7 +308,10 @@ class Tomasulo {
       const cacheResult = this.cache.write(station.address, bytes);
       station.remaining = cacheResult.latency;
       station.state = 'MEM';
+      station.execStart = this.cycle;
       station.note = cacheResult.hit ? 'HIT' : 'MISS';
+      const record = this.dynamic.find((item) => item.uid === station.uid);
+      if (record) record.execStart = this.cycle;
       memoryStarts++;
       this.log((cacheResult.hit ? 'Cache HIT' : 'Cache MISS') + ': store ' + station.address);
     });
@@ -338,14 +329,6 @@ class Tomasulo {
         station.Vj = this.executeALU(station);
         const record = this.dynamic.find((item) => item.uid === station.uid);
         if (record) record.execEnd = this.cycle;
-      }
-    });
-
-    this.loadBuffers.concat(this.storeBuffers).forEach((station) => {
-      if (!station.busy) return;
-      if (station.state === 'ADDRESS_EXEC') {
-        station.remaining--;
-        if (station.remaining === 0) station.state = 'MEM_READY';
       }
     });
 
@@ -388,45 +371,6 @@ class Tomasulo {
 
   rangesOverlap(a, sizeA, b, sizeB) {
     return a < b + sizeB && b < a + sizeA;
-  }
-
-  loadAddressAllowed(load) {
-    const olderStores = this.storeBuffers.filter((store) => store.busy && store.uid < load.uid);
-    for (let i = 0; i < olderStores.length; i++) {
-      const store = olderStores[i];
-      if (store.address === null) {
-        this.log('Address-clash wait: load ' + load.uid + ' waits for store address');
-        return false;
-      }
-      if (store.state !== 'DONE' &&
-          this.rangesOverlap(load.address, load.addressSize, store.address, store.addressSize)) {
-        this.log('Address-clash wait: load ' + load.uid + ' overlaps older store ' + store.uid);
-        return false;
-      }
-    }
-    return true;
-  }
-
-  storeAddressAllowed(store) {
-    if (this.hasOlderUnresolvedBranch(store.uid)) {
-      this.log('Address-clash wait: store ' + store.uid + ' waits for an older unresolved branch');
-      return false;
-    }
-    const older = this.loadBuffers.concat(this.storeBuffers).filter((item) => item.busy && item.uid < store.uid);
-    for (let i = 0; i < older.length; i++) {
-      const item = older[i];
-      if (item.address === null) {
-        this.log('Address-clash wait: store ' + store.uid + ' waits for older memory address');
-        return false;
-      }
-      if (item.state === 'MEM') {
-        if (this.rangesOverlap(store.address, store.addressSize, item.address, item.addressSize)) {
-          this.log('Address-clash wait: store ' + store.uid + ' overlaps older memory operation ' + item.uid);
-          return false;
-        }
-      }
-    }
-    return true;
   }
 
   executeALU(station) {
@@ -531,6 +475,8 @@ class Tomasulo {
 
     this.rebuildQi();
     this.pc = branch.branchTaken ? branch.target : branch.pc + 1;
+    this.queue = this.makeQueueFrom(this.pc);
+    this.pc = this.queue.length ? this.queue[0].pc : this.instructions.length;
     this.flushedThisCycle = true;
     this.log('Flush complete: PC set to ' + this.pc);
   }
@@ -552,31 +498,28 @@ class Tomasulo {
   }
 
   fetchAndIssue() {
-    if (this.flushedThisCycle) return;
-    if (this.pc < this.instructions.length && this.queue.length < this.config.rsSizes.queue) {
-      const ins = this.instructions[this.pc];
-      const fetchPc = this.pc;
-      const fetchOrder = this.nextFetchOrder++;
-      const entry = { ins: ins, pc: fetchPc, fetchOrder: fetchOrder };
-      if (ins.op === 'BEQ' || ins.op === 'BNE') {
-        entry.predictedTaken = this.predictorBits >= 2;
-        entry.nextPc = entry.predictedTaken ? ins.target : fetchPc + 1;
-      }
-      this.queue.push(entry);
-      this.pcVisits[fetchPc] = (this.pcVisits[fetchPc] || 0) + 1;
-      entry.iteration = this.pcVisits[fetchPc] - 1;
-      this.pc++;
-      if (entry.predictedTaken !== undefined) this.pc = entry.nextPc;
+    if (this.flushedThisCycle || this.queue.length === 0) return;
+    const entry = this.queue[0];
+    if ((entry.ins.op === 'BEQ' || entry.ins.op === 'BNE') && entry.predictedTaken === undefined) {
+      entry.predictedTaken = this.predictorBits >= 2;
+      entry.nextPc = entry.predictedTaken ? entry.ins.target : entry.pc + 1;
     }
 
-    if (this.queue.length > 0) {
-      const entry = this.queue[0];
-      if (this.issue(entry.ins, entry)) this.queue.shift();
+    if (!this.issue(entry.ins, entry)) return;
+    this.queue.shift();
+    if ((entry.ins.op === 'BEQ' || entry.ins.op === 'BNE') && entry.predictedTaken) {
+      this.queue = this.makeQueueFrom(entry.nextPc);
     }
+    this.pc = this.queue.length ? this.queue[0].pc : this.instructions.length;
   }
 
   issue(ins, metadata) {
     metadata = metadata || {};
+    const isLoad = ['LW', 'LD', 'L.D', 'L.S'].indexOf(ins.op) !== -1;
+    const isStore = ['SW', 'SD', 'S.D', 'S.S'].indexOf(ins.op) !== -1;
+    const memoryInfo = isLoad || isStore ? this.prepareMemoryIssue(ins, isLoad) : null;
+    if (memoryInfo === false) return false;
+
     let station = null;
     if (['ADD.D', 'SUB.D'].indexOf(ins.op) !== -1) station = this.fpAdd.find((item) => !item.busy);
     else if (['MUL.D', 'DIV.D'].indexOf(ins.op) !== -1) station = this.fpMul.find((item) => !item.busy);
@@ -622,16 +565,42 @@ class Tomasulo {
       execStart: null, execEnd: null, write: null, flushed: false, note: '' };
     this.dynamic.push(record);
 
-    if (['LW', 'LD', 'L.D', 'L.S'].indexOf(ins.op) !== -1) {
-      this.issueLoad(station, ins);
-    } else if (['SW', 'SD', 'S.D', 'S.S'].indexOf(ins.op) !== -1) {
-      this.issueStore(station, ins);
+    if (isLoad) {
+      this.issueLoad(station, ins, memoryInfo);
+    } else if (isStore) {
+      this.issueStore(station, ins, memoryInfo);
     } else if (ins.op === 'BEQ' || ins.op === 'BNE') {
       this.issueBranch(station, ins);
     } else {
       this.issueALU(station, ins);
     }
     return true;
+  }
+
+  prepareMemoryIssue(ins, isLoad) {
+    const parsedAddress = this.parser.parseAddress(ins.args[1]);
+    const baseIndex = parseInt(parsedAddress.base.slice(1), 10);
+    if (baseIndex !== 0 && this.qiR[baseIndex]) {
+      this.log('Issue stall: ' + (isLoad ? 'load' : 'store') + ' waits for base register ' + parsedAddress.base);
+      return false;
+    }
+
+    const baseValue = baseIndex === 0 ? 0 : this.registerR[baseIndex];
+    const address = baseValue + parsedAddress.offset;
+    const size = this.memorySizeFor(ins.op);
+    const olderMemory = this.loadBuffers.concat(this.storeBuffers)
+      .filter((station) => station.busy && station.uid < this.nextUid);
+    for (let i = 0; i < olderMemory.length; i++) {
+      const older = olderMemory[i];
+      const isConflictCandidate = !isLoad || older.group === 'STORE';
+      const isComplete = older.state === 'DONE' || older.state === 'DONE_WRITE';
+      if (isConflictCandidate && !isComplete &&
+          this.rangesOverlap(address, size, older.address, older.addressSize)) {
+        this.log('Address-clash wait: ' + (isLoad ? 'load' : 'store') + ' cannot issue before older memory operation ' + older.uid + ' completes');
+        return false;
+      }
+    }
+    return { address: address, size: size, base: parsedAddress.base, baseValue: baseValue, offset: parsedAddress.offset };
   }
 
   issueBranch(station, ins) {
@@ -696,23 +665,15 @@ class Tomasulo {
     else this.qiF[index] = tag;
   }
 
-  issueLoad(station, ins) {
+  issueLoad(station, ins, memoryInfo) {
     station.destKind = ['L.D', 'L.S'].indexOf(ins.op) !== -1 ? 'F' : 'R';
     station.dest = this.parser.parseRegister(ins.args[0], station.destKind);
-    const address = this.parser.parseAddress(ins.args[1]);
-    station.offset = address.offset;
-    station.base = address.base;
-    const baseIndex = parseInt(address.base.slice(1), 10);
-    if (baseIndex === 0) {
-      station.baseValue = 0;
-      station.baseReady = true;
-    } else if (this.qiR[baseIndex]) {
-      station.baseReady = false;
-      station.Qj = this.qiR[baseIndex];
-    } else {
-      station.baseValue = this.registerR[baseIndex];
-      station.baseReady = true;
-    }
+    station.address = memoryInfo.address;
+    station.addressSize = memoryInfo.size;
+    station.offset = memoryInfo.offset;
+    station.base = memoryInfo.base;
+    station.baseValue = memoryInfo.baseValue;
+    station.baseReady = true;
     if (!(station.destKind === 'R' && station.dest === 0)) {
       if (!this.hasOlderUnresolvedBranch(station.uid)) {
         this.setQi(station.destKind, station.dest, station.name);
@@ -720,30 +681,21 @@ class Tomasulo {
     } else {
       station.dest = null;
     }
-    station.state = station.baseReady ? 'ADDRESS' : 'WAIT';
+    station.state = 'MEM_READY';
   }
 
-  issueStore(station, ins) {
+  issueStore(station, ins, memoryInfo) {
     const sourceKind = ['S.D', 'S.S'].indexOf(ins.op) !== -1 ? 'F' : 'R';
     station.destKind = null;
     station.sourceKind = sourceKind;
     station.dest = null;
-    station.addressSize = this.memorySizeFor(ins.op);
+    station.address = memoryInfo.address;
+    station.addressSize = memoryInfo.size;
     const sourceIndex = this.parser.parseRegister(ins.args[0], sourceKind);
-    const address = this.parser.parseAddress(ins.args[1]);
-    station.offset = address.offset;
-    station.base = address.base;
-    const baseIndex = parseInt(address.base.slice(1), 10);
-    if (baseIndex === 0) {
-      station.baseValue = 0;
-      station.baseReady = true;
-    } else if (this.qiR[baseIndex]) {
-      station.baseReady = false;
-      station.Qj = this.qiR[baseIndex];
-    } else {
-      station.baseValue = this.registerR[baseIndex];
-      station.baseReady = true;
-    }
+    station.offset = memoryInfo.offset;
+    station.base = memoryInfo.base;
+    station.baseValue = memoryInfo.baseValue;
+    station.baseReady = true;
     if (sourceKind === 'F') {
       if (this.qiF[sourceIndex]) station.Qk = this.qiF[sourceIndex];
       else { station.Vk = this.registerF[sourceIndex]; station.dataReady = true; }
@@ -752,7 +704,7 @@ class Tomasulo {
       else if (this.qiR[sourceIndex]) station.Qk = this.qiR[sourceIndex];
       else { station.Vk = this.registerR[sourceIndex]; station.dataReady = true; }
     }
-    station.state = station.baseReady ? 'ADDRESS' : 'WAIT';
+    station.state = 'MEM_READY';
   }
 
   freeStations() {
@@ -779,7 +731,7 @@ class Tomasulo {
       intStations: this.intStations.map((row) => Object.assign({}, row)),
       loadBuffers: this.loadBuffers.map((row) => Object.assign({}, row)),
       storeBuffers: this.storeBuffers.map((row) => Object.assign({}, row)),
-      queue: this.queue.map((ins) => ins.text)
+      queue: this.queue.map((entry) => entry.ins.text)
     };
   }
 }

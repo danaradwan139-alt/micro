@@ -50,12 +50,14 @@ Typical states include:
 - `WAIT`: waiting for operands;
 - `READY`: ready to execute;
 - `EXEC`: arithmetic execution in progress;
-- `ADDRESS`: effective-address calculation waiting to start;
-- `ADDRESS_EXEC`: effective-address calculation in progress;
-- `MEM_READY`: address has been calculated and memory ordering is checked;
-- `MEM`: cache/memory access in progress;
+- `MEM_READY`: effective address is known; waiting for memory ordering and access;
+- `MEM`: cache access in progress;
 - `DONE`: operation has finished;
 - `DONE_WRITE`: CDB write-back completed.
+
+For loads and stores, the effective address is calculated during issue when the base operand is ready. If the base is waiting on a producer, it is calculated as soon as that value is broadcast. Cache access latency is the only memory execution latency; there is no separate address-calculation cycle.
+
+The instruction queue is initialized in source order. Issue always attempts its FIFO head and removes that entry only after a successful issue. Branch predictions replace the younger queue tail with the predicted path; a misprediction rebuilds it from the resolved path.
 
 ## `step()`
 
@@ -159,7 +161,6 @@ This method:
 
 - decrements arithmetic execution counters;
 - moves arithmetic stations from `EXEC` to `DONE`;
-- decrements address calculations;
 - starts cache operations;
 - decrements memory latency;
 - produces load values;
@@ -178,22 +179,7 @@ Checks whether two byte ranges overlap:
 
 This is used for RAW/WAR/WAW-style memory ordering.
 
-### `loadAddressAllowed(load)`
-
-A load may start only if every older store:
-
-- has a computed address;
-- does not overlap the load unless the store has finished memory access.
-
-The phase 2 implementation waits and logs an address-clash condition where needed.
-
-### `storeAddressAllowed(store)`
-
-A store may start only if:
-
-- its data operand is ready;
-- every older load/store has an address;
-- none of the older operations overlap the store while unfinished.
+Before a load or store is issued, its effective address is calculated if the base register is ready. A load waits in the issue queue while it overlaps an unfinished older store. A store waits while it overlaps an unfinished older load or store. Once clear, the instruction enters its buffer in that same cycle. A store with unavailable data may issue, but its cache access waits for the data operand.
 
 ## `executeALU(station)`
 

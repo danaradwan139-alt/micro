@@ -75,7 +75,7 @@ Supported instructions:
 
 ## Configuration and Preloading
 
-The configuration form controls instruction latencies, station/buffer sizes, queue size, cache geometry, memory size and the reproducible random-memory seed.
+The configuration form controls instruction latencies, station/buffer sizes, cache geometry, memory size and the reproducible random-memory seed. In Tomasulo mode, the instruction queue starts with the program in source order and issues FIFO.
 
 Preload syntax:
 
@@ -95,7 +95,9 @@ Random memory is initialized with doubles in `[1, 10)` at each 8-byte address. T
 ### Tomasulo
 
 - An instruction can issue in the cycle it is fetched.
-- Earliest execution begins in the following cycle.
+- Load/store effective addresses are calculated in the issue cycle; cache access begins in the following cycle.
+- For loads and stores, execution latency is the cache hit latency or miss latency (`hitLatency + missPenalty`), with no separate address-calculation cycle.
+- Other instructions begin execution no earlier than the cycle after issue.
 - Latency `L` occupies cycles `s` through `s + L - 1`.
 - A completed result broadcasts on the CDB no earlier than the next cycle.
 - Dependents can start the cycle after receiving a broadcast.
@@ -169,17 +171,17 @@ Stores are blocked behind older unresolved branches so a wrong-path store cannot
 
 Preload values in the GUI using the comments in each source file.
 
-| Sample | Demonstration | Expected result |
-|---|---|---|
-| `01_loop.txt` | Four-iteration FP load/multiply/add/store loop | `R1 = 32`; four values at addresses 0-24 updated |
-| `02_renaming_raw_war_waw.txt` | FP RAW, WAR and WAW interactions with different latencies | `F10 = 20`, `F12 = 7`, `F14 = 13` |
-| `03_store_then_load.txt` | Store followed by load at the same address | `F2 = 3.5` |
-| `04_load_then_store.txt` | Load, overlapping store, then load | final `F2 = 9.25` |
-| `05_independent_memory.txt` | Independent loads/stores at different addresses | no memory dependence between address ranges |
-| `06_cache_accesses.txt` | Repeated block hits plus distinct-block misses and eviction | hit/miss counters change; use a 16-byte cache/block to make eviction immediate |
-| `07_branch_loop.txt` | Taken loop branches then a not-taken exit | `R1 = 3`, `R3 = 7` |
-| `08_cdb_conflict.txt` | FP operations competing for the CDB | set `MUL.D` latency to 1 to align completion with the `ADD.D`; oldest request wins |
-| `09_no_loop_branch.txt` | Taken branch skips fall-through instruction | `R3 = 0`, `R4 = 7` |
+| Sample                        | Demonstration                                               | Expected result                                                                    |
+| ----------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `01_loop.txt`                 | Four-iteration FP load/multiply/add/store loop              | `R1 = 32`; four values at addresses 0-24 updated                                   |
+| `02_renaming_raw_war_waw.txt` | FP RAW, WAR and WAW interactions with different latencies   | `F10 = 20`, `F12 = 7`, `F14 = 13`                                                  |
+| `03_store_then_load.txt`      | Store followed by load at the same address                  | `F2 = 3.5`                                                                         |
+| `04_load_then_store.txt`      | Load, overlapping store, then load                          | final `F2 = 9.25`                                                                  |
+| `05_independent_memory.txt`   | Independent loads/stores at different addresses             | no memory dependence between address ranges                                        |
+| `06_cache_accesses.txt`       | Repeated block hits plus distinct-block misses and eviction | hit/miss counters change; use a 16-byte cache/block to make eviction immediate     |
+| `07_branch_loop.txt`          | Taken loop branches then a not-taken exit                   | `R1 = 3`, `R3 = 7`                                                                 |
+| `08_cdb_conflict.txt`         | FP operations competing for the CDB                         | set `MUL.D` latency to 1 to align completion with the `ADD.D`; oldest request wins |
+| `09_no_loop_branch.txt`       | Taken branch skips fall-through instruction                 | `R3 = 0`, `R4 = 7`                                                                 |
 
 ## Validation Cases
 

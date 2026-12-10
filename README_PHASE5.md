@@ -82,7 +82,6 @@ The form exposes:
 
 - every execution latency;
 - reservation station and buffer sizes;
-- instruction queue size;
 - cache size, block size and latencies;
 - memory size;
 - random-memory seed.

@@ -171,8 +171,6 @@
     next.latencies.ADDI = Number(byId('latAddi').value);
     next.latencies.SUBI = Number(byId('latSubi').value);
     next.latencies.BRANCH = Number(byId('latBranch').value);
-    next.latencies.LOAD = Number(byId('latLoad').value);
-    next.latencies.STORE = Number(byId('latStore').value);
     next.rsSizes.fpAdd = Number(byId('fpAddSize').value);
     next.rsSizes.fpMul = Number(byId('fpMulSize').value);
     next.rsSizes.int = Number(byId('intSize').value);
@@ -351,7 +349,7 @@
     allLogs = allLogs.filter((event) => event.cycle <= cycle);
   }
 
-  /* The Tomasulo engine records execStart on the station for loads/stores (address-calculation start)
+  /* The Tomasulo engine records execStart on the station for loads/stores (cache-access start)
      but not on the instruction record, so copy it over for the timing table. */
   function fillMissingExecStarts() {
     if (!engine.dynamic || !engine.loadBuffers || !engine.storeBuffers) return;
@@ -667,7 +665,7 @@
       return;
     }
     const cell = (v) => (v === null || v === undefined ? dash : '<span class="num">' + v + '</span>');
-    let html = '<table><thead><tr><th>#</th><th class="left">Instruction</th><th>Issue</th><th title="For loads/stores: start of the address calculation">Exec start</th><th title="For loads/stores: end of the memory access">Exec end</th><th>Write</th><th>Status</th><th class="left">Notes</th></tr></thead><tbody>';
+    let html = '<table><thead><tr><th>#</th><th class="left">Instruction</th><th>Issue</th><th title="For loads/stores: start of the cache access">Exec start</th><th title="For loads/stores: end of the cache access">Exec end</th><th>Write</th><th>Status</th><th class="left">Notes</th></tr></thead><tbody>';
     dyn.forEach((r, i) => {
       const st = tomasuloStatus(r);
       const now = (v) => (v === cycle && v !== null ? ' class="now"' : '');
@@ -743,8 +741,6 @@
     WAIT: ['Waiting', 'warn', 'Waiting for operands from the CDB'],
     READY: ['Ready', 'info', 'Operands ready, waiting to start executing'],
     EXEC: ['Executing', 'ok', 'Executing in a functional unit'],
-    ADDRESS: ['Addr pending', 'info', 'Base register ready, address calculation not started'],
-    ADDRESS_EXEC: ['Calc addr', 'ok', 'Calculating the effective address'],
     MEM_READY: ['Mem wait', 'warn', 'Address known, waiting for ordering checks / memory port'],
     MEM: ['Memory', 'ok', 'Accessing the data cache'],
     DONE: ['Wait CDB', 'purple', 'Finished, waiting for the common data bus'],
