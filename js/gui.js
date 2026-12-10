@@ -1304,6 +1304,20 @@
       else if (event.key === 'ArrowLeft') { event.preventDefault(); back(); }
       else if (event.key === ' ' && tag !== 'BUTTON') { event.preventDefault(); togglePlay(); }
     });
+
+    byId('listingToggle').addEventListener('click', () => {
+      const listing = byId('programListing');
+      const button = byId('listingToggle');
+      const collapsed = listing.classList.toggle('collapsed');
+      button.textContent = collapsed ? '+' : '−';
+      button.title = collapsed ? 'Maximize instruction listing' : 'Minimize instruction listing';
+      button.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    });
+    byId('listingEdit').addEventListener('click', () => {
+      const editor = byId('programText');
+      editor.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      editor.focus();
+    });
   }
 
   /* ------------------------------------------------------------------ *

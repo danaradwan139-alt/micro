@@ -115,7 +115,13 @@
             <textarea id="programText" spellcheck="false" wrap="off" aria-label="Assembly program"></textarea>
           </div>
 
-          <h3 class="sub">Instruction listing</h3>
+          <div class="listing-heading">
+            <h3 class="sub">Instruction listing</h3>
+            <div class="listing-actions">
+              <button id="listingToggle" type="button" class="listing-toggle" title="Minimize instruction listing" aria-expanded="true">−</button>
+              <button id="listingEdit" type="button" class="listing-edit" title="Edit program text">Edit</button>
+            </div>
+          </div>
           <div id="programListing" class="listing"></div>
         </div>
 
