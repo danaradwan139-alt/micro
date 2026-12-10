@@ -49,6 +49,11 @@
 
   <div class="controlbar">
     <div class="ctl-group">
+      <button id="sidebarToggle" type="button" class="btn" title="Show / hide the program and configuration panel" aria-pressed="true">
+        <svg class="ic"><use href="#i-panel"/></svg><span id="sidebarLabel">Hide setup</span>
+      </button>
+    </div>
+    <div class="ctl-group">
       <button id="assembleButton" type="button" class="btn btn-primary" title="Parse the program and reset the simulator (Ctrl+Enter)">
         <svg class="ic"><use href="#i-reset"/></svg>Assemble / Reset
       </button>
@@ -74,11 +79,6 @@
       <button id="runNButton" type="button" class="btn" title="Run N cycles">Run N</button>
       <button id="runEndButton" type="button" class="btn" title="Run until the program finishes">
         <svg class="ic"><use href="#i-ff"/></svg>Run to end
-      </button>
-    </div>
-    <div class="ctl-group">
-      <button id="sidebarToggle" type="button" class="btn" title="Show / hide the program and configuration panel" aria-pressed="true">
-        <svg class="ic"><use href="#i-panel"/></svg><span id="sidebarLabel">Hide setup</span>
       </button>
     </div>
     <div class="ctl-hint">&larr; &rarr; step &middot; Space play &middot; Ctrl+Enter assemble</div>
@@ -168,8 +168,6 @@
     <!-- ============ MAIN AREA ============ -->
     <main class="content">
 
-      <section id="summaryStrip" class="summary-strip" aria-label="Summary"></section>
-
       <nav class="tabs" role="tablist" aria-label="Views">
         <button type="button" class="tab active" data-tab="dashTab" role="tab">Dashboard</button>
         <button type="button" class="tab" data-tab="registersTab" role="tab">Registers</button>
@@ -188,13 +186,13 @@
             <div class="card-head"><h2>2-bit branch predictor</h2></div>
             <div id="predictorState"></div>
           </div>
-          <div class="card tomasulo-only">
-            <div class="card-head"><h2>Instruction queue</h2><span id="queueCount" class="count"></span></div>
-            <div id="queueTable"></div>
-          </div>
         </div>
 
         <div class="dash-main">
+          <div class="card dash-queue tomasulo-only">
+            <div class="card-head"><h2>Instruction queue</h2><span id="queueCount" class="count"></span></div>
+            <div id="queueTable"></div>
+          </div>
           <div class="card dash-timing">
             <div class="card-head">
               <h2 id="timingTitle">Instruction timing</h2>
@@ -202,11 +200,10 @@
             </div>
             <div id="timingTable" class="table-scroll timing-scroll"></div>
           </div>
-
-          <div class="tomasulo-only dash-stations">
-            <div class="section-title">Reservation stations &amp; buffers</div>
-            <div id="stationsTables" class="stations-grid"></div>
-          </div>
+        </div>
+        <div class="tomasulo-only dash-stations">
+          <div class="section-title">Reservation stations &amp; buffers</div>
+          <div id="stationsTables" class="stations-grid"></div>
         </div>
       </section>
 
@@ -214,16 +211,20 @@
       <section id="registersTab" class="tab-pane">
         <div class="card">
           <div class="card-head">
-            <h2>Register files</h2>
+            <h2>Integer Register File</h2>
             <div class="legend">
               <span class="chip changed">changed this cycle</span>
               <span class="chip pending">pending (Qi)</span>
               <label class="check"><input type="checkbox" id="regActiveOnly"> Hide zero registers</label>
             </div>
           </div>
-          <h3 class="sub">Integer &mdash; R0&ndash;R31</h3>
+          <p class="section-description">R0&ndash;R31 are register names. The value shown is the data currently stored, not the register number. In Tomasulo mode, Qi identifies a pending producer.</p>
+          <p id="registerEditStatus" class="register-edit-notice"></p>
           <div id="integerRegisters" class="reg-grid"></div>
-          <h3 class="sub">Floating point &mdash; F0&ndash;F31</h3>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Floating-Point Register File</h2></div>
+          <p class="section-description">F0&ndash;F31 are floating-point register names. Values are displayed compactly; editing is available only before the first simulation cycle.</p>
           <div id="floatingRegisters" class="reg-grid"></div>
         </div>
       </section>
@@ -231,15 +232,26 @@
       <!-- ---- Cache & memory ---- -->
       <section id="cacheTab" class="tab-pane">
         <div class="card">
-          <div class="card-head"><h2>Data cache</h2><span id="cacheGeometry" class="count"></span></div>
+          <div class="card-head">
+            <h2>Memory Operations</h2>
+            <span id="memoryOperationCount" class="count"></span>
+          </div>
+          <p class="section-description">Tomasulo can execute up to two memory operations at once. Each active slot below reflects a load or store currently accessing the cache; operations to the same cache block wait for a slot.</p>
+          <div id="memoryOperationSlots" class="memory-operation-slots"></div>
+          <div id="memoryOperationWaiters" class="memory-operation-waiters"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Data Cache</h2><span id="cacheGeometry" class="count"></span></div>
+          <p class="section-description">Fully associative, LRU, write-back/write-allocate cache: any block can occupy any line. It starts empty; dirty lines contain newer data than main memory until write-back. A miss costs the configured hit latency plus the miss penalty.</p>
           <div id="cacheCounters" class="cache-counters"></div>
           <div id="cacheTable" class="table-scroll"></div>
         </div>
         <div class="card">
           <div class="card-head">
-            <h2>Memory</h2>
-            <span class="hint inline">Shows memory with dirty cache lines overlaid (write-back).</span>
+            <h2>Main Memory</h2>
+            <span class="hint inline">Rows show current values, including dirty cache data.</span>
           </div>
+          <p class="section-description">Memory is byte-addressable: each address stores one 8-bit byte. Each row begins at a byte address and shows one 8-byte double; the double index is the start address divided by 8.</p>
           <div class="mem-controls">
             <button type="button" id="memPrev" class="btn btn-sm">&lsaquo; Prev</button>
             <span id="memPageLabel" class="count"></span>
@@ -249,15 +261,12 @@
             <label class="check"><input type="checkbox" id="memChanged"> Changed rows only</label>
           </div>
           <div id="memoryTable" class="table-scroll mem-scroll"></div>
+          <section id="memoryDetails" class="memory-details" hidden aria-live="polite"></section>
         </div>
       </section>
 
       <!-- ---- Log & stats ---- -->
       <section id="logTab" class="tab-pane">
-        <div class="card">
-          <div class="card-head"><h2>Statistics</h2></div>
-          <div id="statistics" class="statistics"></div>
-        </div>
         <div class="card">
           <div class="card-head">
             <h2>Event log</h2>
@@ -276,6 +285,20 @@
 
     </main>
   </div>
+
+  <dialog id="registerEditDialog" class="register-dialog" aria-labelledby="registerEditTitle">
+    <form id="registerEditForm">
+      <h2 id="registerEditTitle">Edit register value</h2>
+      <p id="registerEditHelp" class="section-description"></p>
+      <label id="registerEditLabel" for="registerEditInput"></label>
+      <input id="registerEditInput" type="text" autocomplete="off" spellcheck="false">
+      <p id="registerEditError" class="register-edit-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="submit" class="btn btn-primary">Save value</button>
+        <button id="registerEditCancel" type="button" class="btn">Cancel</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="js/config.js"></script>
   <script src="js/parser.js"></script>

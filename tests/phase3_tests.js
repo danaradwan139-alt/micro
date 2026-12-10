@@ -65,6 +65,14 @@
     engine.step();
     if (engine.predictorBits !== 3) throw new Error('predictor should start strongly taken');
     runToEnd(engine);
-    if (engine.predictorBits < 0 || engine.predictorBits > 3) throw new Error('predictor outside 2-bit range');
+    const branch = engine.dynamic.find((record) => record.op === 'BEQ');
+    if (engine.predictorBits !== 2) throw new Error('not-taken branch did not decrement the counter');
+    if (!branch || branch.predictedTaken !== true || branch.taken !== false || branch.resolvedCycle === undefined) {
+      throw new Error('branch prediction result was not recorded at execution');
+    }
+
+    const taken = makeEngine('BEQ R0,R0,NEXT\nNEXT:\nADDI R2,R0,#1');
+    runToEnd(taken);
+    if (taken.predictorBits !== 3) throw new Error('taken branch did not saturate at 11');
   });
 })();

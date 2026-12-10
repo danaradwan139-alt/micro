@@ -57,7 +57,7 @@ Typical states include:
 
 For loads and stores, the effective address is calculated during issue when the base operand is ready. If the base is waiting on a producer, it is calculated as soon as that value is broadcast. Cache access latency is the only memory execution latency; there is no separate address-calculation cycle.
 
-The instruction queue is initialized in source order. Issue always attempts its FIFO head and removes that entry only after a successful issue. Branch predictions replace the younger queue tail with the predicted path; a misprediction rebuilds it from the resolved path.
+The instruction queue is bounded by the configured queue size and filled in source order. Issue always attempts its FIFO head and removes that entry only after a successful issue; fetched instructions refill the available slots. Branch predictions replace the younger queue tail with the predicted path; a misprediction rebuilds it from the resolved path.
 
 ## `step()`
 
@@ -145,7 +145,7 @@ The effective-address result is stored in `station.address`.
 
 `startMemoryOperations()` starts load/store cache accesses after address calculation and memory ordering checks.
 
-At most two memory operations may start in one cycle.
+At most two memory operations may be in progress at once, and concurrent operations must access different cache blocks. A waiting operation starts when a slot becomes available.
 
 The cache result supplies:
 

@@ -75,7 +75,7 @@ Supported instructions:
 
 ## Configuration and Preloading
 
-The configuration form controls instruction latencies, station/buffer sizes, cache geometry, memory size and the reproducible random-memory seed. In Tomasulo mode, the instruction queue starts with the program in source order and issues FIFO.
+The configuration form controls instruction latencies, station/buffer sizes, instruction-queue capacity, cache geometry, memory size and the reproducible random-memory seed. In Tomasulo mode, the bounded instruction queue starts in source order, issues FIFO and refills as entries issue.
 
 Preload syntax:
 
@@ -150,6 +150,12 @@ The Qi condition prevents an older operation from overwriting a newer writer.
 ## Branch Prediction and Flushes
 
 Both engines use one shared 2-bit saturating predictor, initialized strongly taken (`11`). States `10` and `11` predict taken; states `00` and `01` predict not taken. A taken result increments the state; not taken decrements it, saturating at the ends.
+
+The Dashboard shows the current counter and prediction, plus the outcome and accuracy of the most recently resolved branch.
+
+The Registers view distinguishes register names from their stored values and shows Qi/pending status in Tomasulo mode. Values can be edited before cycle 1; R0 is fixed at zero, and editing is locked after execution begins. The Cache & Memory view shows exactly two Tomasulo memory-operation slots, expandable byte-level details for each displayed double, and cache block/line state. Dirty-cache details distinguish effective bytes from the older main-memory bytes.
+
+On reset, the first ten doubles are initialized at byte addresses `0, 8, …, 72` to `4, 2, 3, 6, 5, 10, 7, 8, 9, 9`; remaining memory uses the configured deterministic seed.
 
 Tomasulo permits younger instructions to issue and execute behind an unresolved branch, but prevents them from broadcasting or accessing memory. If prediction is wrong, all younger instructions and station entries are flushed, the register-status tables are rebuilt from surviving operations, and fetch restarts at the correct PC in the following cycle.
 

@@ -17,6 +17,7 @@
   let historyIndex = -1;
   let allLogs = [];            // cumulative event log [{cycle, message}]
   let playTimer = null;
+  let editingRegister = null;
 
   const MAX_HISTORY = 4000;
   const GUI_CYCLE_LIMIT = 20000;
@@ -27,7 +28,8 @@
     logFilter: 'all',
     memPage: 0,
     memChangedOnly: false,
-    regActiveOnly: false
+    regActiveOnly: false,
+    selectedMemAddress: null
   };
   const MEM_PAGE_ROWS = 64;    // rows of 8 bytes per page
 
@@ -250,7 +252,7 @@
       memory.seedRandom(config.seed);
       cache = new Cache(memory, config);
       if (config.mode === 'pipeline') {
-        engine = new Pipeline(parsedProgram.instructions, config, memory, cache);
+        engine = new Pipeline(parsedProgram.instructions, config, memory, cache, { branchPolicy: 'dynamic' });
       } else {
         engine = new Tomasulo(parsedProgram.instructions, config, memory, cache);
       }
@@ -265,6 +267,7 @@
       historyIndex = -1;
       allLogs = [];
       ui.memPage = 0;
+      ui.selectedMemAddress = null;
       pushHistory();
       render();
       if (!silent) toast('Assembled ' + parsedProgram.instructions.length + ' instructions · ' +
@@ -314,6 +317,7 @@
     if (snapshot.pcVisits) engine.pcVisits = Object.assign({}, snapshot.pcVisits);
     if (snapshot.nextUid !== undefined) engine.nextUid = snapshot.nextUid;
     if (snapshot.nextFetchOrder !== undefined) engine.nextFetchOrder = snapshot.nextFetchOrder;
+    if (snapshot.fetchPc !== undefined) engine.fetchPc = snapshot.fetchPc;
     engine.memory.bytes.set(snapshot.memory);
 
     engine.cache.reset();
@@ -482,66 +486,9 @@
     return (op === 'BEQ' || op === 'BNE') && /resolved/.test(record.note || '');
   }
 
-  function computeStats(entry) {
-    const snap = entry.snapshot;
-    const dyn = snap.dynamic || [];
-    const cycle = snap.cycle || 0;
-    let issued, completed, flushedCount = 0;
-    if (ui.mode === 'pipeline') {
-      issued = dyn.filter((r) => r.IF <= cycle).length;
-      completed = dyn.filter((r) => r.WB <= cycle).length;
-    } else {
-      issued = dyn.filter((r) => !r.flushed && r.issue !== null && r.issue !== undefined).length;
-      completed = dyn.filter(isComplete).length;
-      flushedCount = dyn.filter((r) => r.flushed).length;
-    }
-    const hits = entry.cacheExtra.hits;
-    const misses = entry.cacheExtra.misses;
-    const accesses = hits + misses;
-    return {
-      cycle: cycle,
-      issued: issued,
-      completed: completed,
-      flushedCount: flushedCount,
-      total: dyn.length,
-      ipc: cycle > 0 ? completed / cycle : 0,
-      hits: hits,
-      misses: misses,
-      hitRate: accesses > 0 ? hits / accesses : null,
-      mispredictions: snap.branchMispredictions || 0,
-      flushes: snap.flushes || 0
-    };
-  }
-
   /* ------------------------------------------------------------------ *
-   *  Render: summary, listing, CDB, predictor, queue
+   *  Render: listing, CDB, predictor, queue
    * ------------------------------------------------------------------ */
-  function renderSummary(entry) {
-    const s = computeStats(entry);
-    const snap = entry.snapshot;
-    const cards = [];
-    cards.push(['s-info', 'Completed', s.completed + '<small> / ' + (ui.mode === 'pipeline' ? s.total : s.issued) + '</small>',
-      ui.mode === 'pipeline' ? 'instructions through WB' : 'completed / issued']);
-    cards.push(['s-ok', 'IPC', s.ipc.toFixed(3), 'instructions per cycle']);
-    cards.push(['s-teal', 'Cache hit rate', s.hitRate === null ? '&ndash;' : Math.round(s.hitRate * 100) + '%',
-      s.hits + ' hits · ' + s.misses + ' misses']);
-    cards.push(['s-warn', 'Mispredictions', String(s.mispredictions), s.flushes + ' flushes']);
-    if (ui.mode === 'tomasulo' && snap.stations) {
-      let busy = 0;
-      let total = 0;
-      ['fpAdd', 'fpMul', 'intStations', 'loadBuffers', 'storeBuffers'].forEach((k) => {
-        (snap.stations[k] || []).forEach((st) => { total++; if (st.busy) busy++; });
-      });
-      cards.push(['s-purple', 'Stations busy', busy + '<small> / ' + total + '</small>', 'reservation stations + buffers']);
-      cards.push(['s-bad', 'Flushed instr.', String(s.flushedCount), 'discarded wrong-path work']);
-    } else {
-      cards.push(['s-purple', 'Total cycles', String(engine.totalCycles || 0), 'for the whole program']);
-    }
-    byId('summaryStrip').innerHTML = cards.map((c) =>
-      '<div class="stat ' + c[0] + '"><div class="lbl">' + c[1] + '</div><div class="val">' + c[2] +
-      '</div><div class="sub2">' + c[3] + '</div></div>').join('');
-  }
-
   function renderProgramListing(snap) {
     if (!parsedProgram) { byId('programListing').innerHTML = ''; return; }
     const labels = labelMap();
@@ -802,24 +749,126 @@
   /* ------------------------------------------------------------------ *
    *  Render: registers
    * ------------------------------------------------------------------ */
-  function regGrid(values, prevValues, qi, prefix, hideZero) {
+  function regGrid(values, prevValues, qi, prefix, hideZero, cycle) {
     let html = '';
     values.forEach((value, i) => {
       const changed = prevValues && prevValues[i] !== value && !(Number.isNaN(value) && Number.isNaN(prevValues[i]));
-      const pendingTag = qi ? qi[i] : null;
+      const pendingTag = ui.mode === 'tomasulo' && qi ? qi[i] : null;
       const zero = value === 0 || value === 0n;
-      if (hideZero && zero && !pendingTag && !changed) return;
+      const name = prefix + i;
+      const constantZero = name === 'R0';
+      const canEdit = cycle === 0 && !playTimer && !constantZero && !pendingTag;
+      if (hideZero && zero && !pendingTag && !changed && !constantZero) return;
+      const status = ui.mode === 'tomasulo'
+        ? (pendingTag ? 'Not ready · waiting for ' + pendingTag : 'No pending producer (Qi empty)')
+        : 'No register-renaming tag in Pipeline mode';
+      const qiText = ui.mode === 'tomasulo' ? (pendingTag || '—') : 'not used';
       html += '<div class="reg' + (pendingTag ? ' pending' : '') + (changed ? ' changed' : '') + (zero ? ' zero' : '') + '">' +
-        '<span class="rn">' + prefix + i + '</span>' +
-        (pendingTag ? '<span class="rq">' + tagHtml(pendingTag) + '</span>' : '') +
-        '<span class="rv">' + esc(fmt(value)) + '</span></div>';
+        '<div class="reg-top"><span class="rn">' + name + '</span>' +
+        (constantZero
+          ? '<span class="reg-fixed" title="R0 is architecturally hardwired to zero">Fixed zero</span>'
+          : '<button type="button" class="reg-edit" data-reg-kind="' + prefix + '" data-reg-index="' + i + '"' +
+            (canEdit ? '' : ' disabled title="' + (pendingTag ? 'A producer is pending.' : 'Editing is available only before the first simulation cycle; assemble or reset first.') + '"') +
+            ' aria-label="Edit ' + name + '">Edit</button>') + '</div>' +
+        '<span class="reg-value-label">' + (pendingTag ? 'Last committed value' : 'Current stored value') + '</span>' +
+        '<strong class="rv" title="Stored value: ' + esc(String(value)) + '">' + esc(fmt(value)) + '</strong>' +
+        '<div class="reg-status' + (pendingTag ? ' pending' : '') + '">' +
+        '<span>Qi: <b>' + esc(qiText) + '</b></span><small>' + esc(status) + '</small></div></div>';
     });
     return html || '<div class="empty">All registers are zero.</div>';
   }
 
   function renderRegisters(snap, prevSnap) {
-    byId('integerRegisters').innerHTML = regGrid(snap.registerR, prevSnap && prevSnap.registerR, snap.qiR, 'R', ui.regActiveOnly);
-    byId('floatingRegisters').innerHTML = regGrid(snap.registerF, prevSnap && prevSnap.registerF, snap.qiF, 'F', ui.regActiveOnly);
+    byId('integerRegisters').innerHTML = regGrid(snap.registerR, prevSnap && prevSnap.registerR, snap.qiR, 'R', ui.regActiveOnly, snap.cycle);
+    byId('floatingRegisters').innerHTML = regGrid(snap.registerF, prevSnap && prevSnap.registerF, snap.qiF, 'F', ui.regActiveOnly, snap.cycle);
+    byId('registerEditStatus').textContent = snap.cycle === 0 && !playTimer
+      ? 'Select Edit to set an initial value. R0 is fixed at zero; Assemble / Reset restores setup preloads.'
+      : 'Editing is locked after cycle 0. Return to the initial cycle or Assemble / Reset before changing values.';
+  }
+
+  function openRegisterEditor(kind, index) {
+    if (!engine || playTimer || engine.cycle !== 0 || (kind === 'R' && index === 0)) return;
+    const snapshot = history[historyIndex].snapshot;
+    const qi = kind === 'R' ? snapshot.qiR : snapshot.qiF;
+    if (ui.mode === 'tomasulo' && qi && qi[index]) {
+      toast('Cannot edit this register while producer ' + qi[index] + ' is pending.', 'error');
+      return;
+    }
+
+    editingRegister = { kind: kind, index: index };
+    const name = kind + index;
+    const value = kind === 'R' ? snapshot.registerR[index] : snapshot.registerF[index];
+    byId('registerEditTitle').textContent = 'Edit ' + name;
+    byId('registerEditLabel').textContent = 'New ' + (kind === 'R' ? 'integer' : 'floating-point') + ' value for ' + name;
+    byId('registerEditHelp').textContent = kind === 'R'
+      ? 'Enter a whole, safely representable integer. This value will be used by instructions in this run.'
+      : 'Enter a finite decimal value. The simulator stores the full parsed value; display formatting does not round it.';
+    byId('registerEditInput').value = String(value);
+    byId('registerEditInput').setAttribute('inputmode', kind === 'R' ? 'numeric' : 'decimal');
+    byId('registerEditError').textContent = '';
+    byId('registerEditError').hidden = true;
+    byId('registerEditDialog').showModal();
+    byId('registerEditInput').focus();
+    byId('registerEditInput').select();
+  }
+
+  function saveRegisterEdit(event) {
+    event.preventDefault();
+    const edit = editingRegister;
+    const input = byId('registerEditInput').value.trim();
+    const errorNode = byId('registerEditError');
+    const fail = (message) => {
+      errorNode.textContent = message;
+      errorNode.hidden = false;
+      byId('registerEditInput').focus();
+    };
+    if (!edit) return;
+    if (!engine || playTimer || engine.cycle !== 0) {
+      fail('Editing is allowed only before the first simulation cycle. Reset the simulator to edit values.');
+      return;
+    }
+    if (edit.kind === 'R' && edit.index === 0) {
+      fail('R0 is hardwired to zero and cannot be edited.');
+      return;
+    }
+    const qi = edit.kind === 'R' ? engine.qiR : engine.qiF;
+    if (ui.mode === 'tomasulo' && qi && qi[edit.index]) {
+      fail('Cannot edit this register while producer ' + qi[edit.index] + ' is pending.');
+      return;
+    }
+    let value;
+    if (edit.kind === 'R') {
+      if (!/^[+-]?\d+$/.test(input)) {
+        fail('Enter a whole-number integer value.');
+        return;
+      }
+      value = Number(input);
+      if (!Number.isSafeInteger(value)) {
+        fail('Enter an integer within the safely representable range.');
+        return;
+      }
+      engine.registerR[edit.index] = value;
+    } else {
+      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(input)) {
+        fail('Enter a valid decimal number.');
+        return;
+      }
+      value = Number(input);
+      if (!Number.isFinite(value)) {
+        fail('Enter a finite floating-point value.');
+        return;
+      }
+      engine.registerF[edit.index] = value;
+    }
+    if (ui.mode === 'pipeline') engine.buildSchedule();
+    history = [];
+    historyIndex = -1;
+    allLogs = [];
+    pushHistory();
+    render();
+    byId('registerEditDialog').close();
+    editingRegister = null;
+    toast('Updated ' + edit.kind + edit.index + ' for this simulation.', 'ok');
   }
 
   /* ------------------------------------------------------------------ *
@@ -837,22 +886,23 @@
     const x = entry.cacheExtra;
     const total = x.hits + x.misses;
     const rate = total ? Math.round((x.hits / total) * 100) : 0;
-    byId('cacheGeometry').textContent = lines.length + ' lines × ' + config.blockSize + ' B · fully associative · LRU · write-back / write-allocate';
+    byId('cacheGeometry').textContent = lines.length + ' lines × ' + config.blockSize + ' B · fully associative · LRU';
     byId('cacheCounters').innerHTML =
       '<span class="cc hit">Hits<b>' + x.hits + '</b></span><span class="cc miss">Misses<b>' + x.misses + '</b></span>' +
       '<span class="cc">Hit rate<b>' + (total ? rate + '%' : '–') + '</b></span>' +
       '<div class="hitbar" title="Hit rate"><i style="width:' + (total ? rate : 0) + '%"></i></div>';
 
-    let html = '<table><thead><tr><th>Line</th><th>Valid</th><th>Dirty</th><th>Block #</th><th>Base addr</th><th>LRU</th><th class="left">Data bytes (hex)</th></tr></thead><tbody>';
+    let html = '<table><thead><tr><th>Line</th><th>Valid</th><th>Dirty</th><th>Block #</th><th>Address range</th><th title="LRU timestamp: the lowest value is the least-recently-used eviction candidate.">LRU timestamp</th><th class="left">Data bytes (hex)</th></tr></thead><tbody>';
     lines.forEach((line, i) => {
       const p = prevLines ? prevLines[i] : null;
       const touched = p && (p.lru !== line.lru || p.tag !== line.tag || p.valid !== line.valid || p.dirty !== line.dirty);
+      const endAddress = line.baseAddress === null ? null : line.baseAddress + config.blockSize - 1;
       html += '<tr class="' + (line.valid ? '' : 'line-invalid') + (line.dirty ? ' line-dirty' : '') + (touched ? ' line-now' : '') + '">' +
         '<td><b>' + line.line + '</b></td>' +
         '<td>' + (line.valid ? badge('V', 'ok') : badge('–', 'muted')) + '</td>' +
         '<td>' + (line.dirty ? badge('D', 'warn', 'Dirty: newer than memory (write-back)') : dash) + '</td>' +
         '<td class="num">' + (line.valid ? line.tag : '–') + '</td>' +
-        '<td class="num">' + (line.baseAddress === null ? '–' : line.baseAddress) + '</td>' +
+        '<td class="num">' + (line.baseAddress === null ? '–' : line.baseAddress + '–' + endAddress) + '</td>' +
         '<td class="num">' + line.lru + '</td>' +
         '<td class="left">' + hexCells(line.bytes) + '</td></tr>';
     });
@@ -902,7 +952,9 @@
       const address = r * 8;
       const dirty = dirtyLines.some((l) => address >= l.baseAddress && address < l.baseAddress + config.blockSize);
       const changed = rowChanged(r);
-      html += '<tr class="' + (changed ? 'mem-changed' : dirty ? 'mem-dirty' : '') + '">' +
+      const selected = ui.selectedMemAddress === address;
+      html += '<tr class="' + (selected ? 'mem-selected' : changed ? 'mem-changed' : dirty ? 'mem-dirty' : '') + '"' +
+        ' data-memory-address="' + address + '" tabindex="0" role="button" aria-expanded="' + selected + '" aria-label="Inspect memory double at byte address ' + address + '">' +
         '<td class="num">' + address + '</td>' +
         '<td class="left">' + hexCells(mem.subarray(address, address + 8)) + '</td>' +
         '<td class="num">' + esc(fmt(view.getFloat64(address, true))) + '</td>' +
@@ -911,10 +963,99 @@
     });
     html += '</tbody></table>';
     byId('memoryTable').innerHTML = html;
+    renderMemoryDetails(snap);
+  }
+
+  function renderMemoryDetails(snap) {
+    const panel = byId('memoryDetails');
+    const address = ui.selectedMemAddress;
+    if (address === null || address < 0 || address + 8 > snap.memory.length) {
+      panel.hidden = true;
+      panel.innerHTML = '';
+      return;
+    }
+
+    const raw = Uint8Array.from(snap.memory);
+    const effective = overlayMemory(snap);
+    const rawView = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const effectiveView = new DataView(effective.buffer, effective.byteOffset, effective.byteLength);
+    const blockNumber = Math.floor(address / config.blockSize);
+    const blockStart = blockNumber * config.blockSize;
+    const blockEnd = blockStart + config.blockSize - 1;
+    const cacheLine = (snap.cache || []).find((line) => line.valid && line.baseAddress === blockStart);
+    const differs = !Array.from(raw.subarray(address, address + 8)).every((byte, i) => byte === effective[address + i]);
+    let byteRows = '';
+    for (let i = 0; i < 8; i++) {
+      const byteAddress = address + i;
+      byteRows += '<tr><td class="num">' + byteAddress + '</td><td class="num">0x' +
+        effective[byteAddress].toString(16).padStart(2, '0') + '</td><td class="num">0x' +
+        raw[byteAddress].toString(16).padStart(2, '0') + '</td></tr>';
+    }
+    panel.hidden = false;
+    panel.innerHTML =
+      '<div class="memory-details-head"><div><h3>Memory at byte address ' + address + '</h3>' +
+      '<p>Double index ' + (address / 8) + ' · 8 consecutive byte addresses</p></div>' +
+      '<button type="button" class="btn btn-sm" data-memory-close aria-label="Close memory details">Close</button></div>' +
+      '<div class="memory-detail-summary"><div><span>Decoded double</span><strong>' +
+      esc(fmt(effectiveView.getFloat64(address, true))) + '</strong></div>' +
+      '<div><span>Cache block</span><strong>' + blockNumber + ' (' + blockStart + '–' + blockEnd + ')</strong></div>' +
+      '<div><span>Cache status</span><strong>' + (cacheLine ? 'Present in line ' + cacheLine.line : 'Not present') + '</strong></div>' +
+      (cacheLine ? '<div><span>Line bits</span><strong>Valid · ' + (cacheLine.dirty ? 'Dirty' : 'Clean') + '</strong></div>' : '') +
+      '</div>' +
+      (differs ? '<p class="memory-raw-note">The dirty cache line has newer bytes than main memory. Effective and raw bytes are shown separately.</p>' : '') +
+      '<div class="table-scroll"><table><thead><tr><th>Byte address</th><th>Effective byte</th><th>Main-memory byte</th></tr></thead><tbody>' +
+      byteRows + '</tbody></table></div>' +
+      '<p class="memory-detail-footnote">Each address stores exactly one byte (8 bits). The decoded double uses the effective bytes; raw main-memory value: ' +
+      esc(fmt(rawView.getFloat64(address, true))) + '.</p>';
+  }
+
+  function renderMemoryOperations(snap) {
+    const slotsNode = byId('memoryOperationSlots');
+    const waitersNode = byId('memoryOperationWaiters');
+    let active = [];
+    let waiting = [];
+    if (ui.mode === 'tomasulo') {
+      const stations = snap.stations || {};
+      ['loadBuffers', 'storeBuffers'].forEach((group) => {
+        (stations[group] || []).forEach((station) => {
+          if (!station.busy) return;
+          if (station.state === 'MEM') active.push(station);
+          else if (station.state === 'MEM_READY') waiting.push(station);
+        });
+      });
+      active.sort((a, b) => a.uid - b.uid);
+      waiting.sort((a, b) => a.uid - b.uid);
+      byId('memoryOperationCount').textContent = active.length + ' / 2 executing';
+      slotsNode.innerHTML = [0, 1].map((slot) => {
+        const station = active[slot];
+        if (!station) return '<div class="memory-operation-slot empty"><span>Slot ' + (slot + 1) + '</span><strong>Available</strong><small>No memory operation is executing in this slot.</small></div>';
+        const dynamic = (snap.dynamic || []).find((record) => record.uid === station.uid);
+        const op = station.op || (dynamic && (dynamic.op || opOf(dynamic.text))) || 'Memory operation';
+        return '<div class="memory-operation-slot active"><span>Slot ' + (slot + 1) + ' · ' + esc(op) + '</span><strong>' +
+          esc(dynamic && dynamic.text || op + ' #' + station.uid) + '</strong><small>Byte address ' +
+          esc(String(station.address)) + ' · Cache ' + esc(station.note || 'access') +
+          (station.remaining > 0 ? ' · ' + station.remaining + ' cycle(s) remaining' : '') + '</small></div>';
+      }).join('');
+      waitersNode.innerHTML = waiting.length
+        ? '<p><b>Waiting for a slot:</b> ' + waiting.map((station) => {
+          const dynamic = (snap.dynamic || []).find((record) => record.uid === station.uid);
+          return '<span class="memory-waiter">' + esc(dynamic && dynamic.text || (station.op || 'Memory operation') + ' #' + station.uid) +
+            ' · address ' + esc(String(station.address)) + '</span>';
+        }).join('') + '</p>'
+        : '<p>No ready memory operations are waiting for an execution slot.</p>';
+    } else {
+      const inMemory = (snap.dynamic || []).filter((record) =>
+        Array.isArray(record.MEM) && record.MEM.indexOf(snap.cycle) !== -1);
+      const current = inMemory.slice(0, 1);
+      byId('memoryOperationCount').textContent = 'Pipeline mode · 1 in-order MEM stage';
+      slotsNode.innerHTML = '<div class="memory-operation-slot active"><span>Pipeline memory stage</span><strong>' +
+        (current.length ? esc(current[0].text) : 'Idle') + '</strong><small>Regular Pipeline executes memory operations in its single in-order MEM stage; the two-slot Tomasulo limit does not apply here.</small></div>';
+      waitersNode.innerHTML = '<p>Switch to Tomasulo mode to inspect its two concurrent memory-operation slots.</p>';
+    }
   }
 
   /* ------------------------------------------------------------------ *
-   *  Render: log + statistics
+   *  Render: event log
    * ------------------------------------------------------------------ */
   function logCategory(message) {
     if (/CDB/.test(message)) return 'cdb';
@@ -952,24 +1093,6 @@
     node.scrollTop = node.scrollHeight;
   }
 
-  function renderStatistics(entry) {
-    const s = computeStats(entry);
-    const cards = [
-      [s.cycle, 'Cycles elapsed'],
-      [s.completed, 'Instructions completed'],
-      [s.ipc.toFixed(3), 'IPC'],
-      [s.hits, 'Cache hits'],
-      [s.misses, 'Cache misses'],
-      [s.hitRate === null ? '–' : (s.hitRate * 100).toFixed(1) + '%', 'Hit rate'],
-      [s.mispredictions, 'Branch mispredictions'],
-      [s.flushes, 'Pipeline flushes']
-    ];
-    if (ui.mode === 'tomasulo') cards.push([s.flushedCount, 'Instructions flushed']);
-    else cards.push([engine.totalCycles || 0, 'Total scheduled cycles']);
-    byId('statistics').innerHTML = cards.map((c) =>
-      '<div class="stat-card"><strong>' + esc(c[0]) + '</strong><span>' + c[1] + '</span></div>').join('');
-  }
-
   function renderProgress(entry) {
     const bar = byId('progressBar');
     if (!engine) { bar.style.width = '0'; return; }
@@ -984,8 +1107,12 @@
    * ------------------------------------------------------------------ */
   function renderEmpty() {
     byId('cycleCounter').textContent = '0';
-    byId('summaryStrip').innerHTML = '';
     byId('timingTable').innerHTML = '<div class="empty">Load or write a program, then press <b>Assemble / Reset</b>.</div>';
+    byId('memoryOperationCount').textContent = 'No simulation loaded';
+    byId('memoryOperationSlots').innerHTML = '';
+    byId('memoryOperationWaiters').innerHTML = '';
+    byId('memoryDetails').hidden = true;
+    byId('memoryDetails').innerHTML = '';
     updateStatus();
   }
 
@@ -998,7 +1125,6 @@
     const prevSnap = prevEntry ? prevEntry.snapshot : null;
 
     byId('cycleCounter').textContent = snap.cycle || 0;
-    renderSummary(entry);
     renderProgramListing(snap);
     renderCdb(snap);
     renderPredictor(snap, prevSnap);
@@ -1008,8 +1134,8 @@
     renderRegisters(snap, prevSnap);
     renderCache(entry, prevEntry);
     renderMemory(snap, prevSnap);
+    renderMemoryOperations(snap);
     renderLog(snap);
-    renderStatistics(entry);
     renderProgress(entry);
     byId('backButton').disabled = historyIndex <= 0;
     updateStatus();
@@ -1129,6 +1255,34 @@
     };
     byId('memJumpBtn').addEventListener('click', jump);
     byId('memJump').addEventListener('keydown', (e) => { if (e.key === 'Enter') jump(); });
+    document.addEventListener('click', (event) => {
+      const editButton = event.target.closest && event.target.closest('.reg-edit');
+      if (editButton && !editButton.disabled) {
+        openRegisterEditor(editButton.dataset.regKind, Number(editButton.dataset.regIndex));
+        return;
+      }
+      if (event.target.closest && event.target.closest('[data-memory-close]')) {
+        ui.selectedMemAddress = null;
+        render();
+        return;
+      }
+      const memoryRow = event.target.closest && event.target.closest('tr[data-memory-address]');
+      if (memoryRow) {
+        ui.selectedMemAddress = Number(memoryRow.dataset.memoryAddress);
+        render();
+      }
+    });
+    byId('memoryTable').addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const memoryRow = event.target.closest && event.target.closest('tr[data-memory-address]');
+      if (!memoryRow) return;
+      event.preventDefault();
+      ui.selectedMemAddress = Number(memoryRow.dataset.memoryAddress);
+      render();
+    });
+    byId('registerEditForm').addEventListener('submit', saveRegisterEdit);
+    byId('registerEditCancel').addEventListener('click', () => byId('registerEditDialog').close());
+    byId('registerEditDialog').addEventListener('close', () => { editingRegister = null; });
 
     const editor = byId('programText');
     editor.addEventListener('input', updateGutter);

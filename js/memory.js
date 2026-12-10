@@ -28,6 +28,10 @@ class Memory {
     for (let address = 0; address + 8 <= this.size; address += 8) {
       this.view.setFloat64(address, 1 + random() * 9, true);
     }
+    [4, 2, 3, 6, 5, 10, 7, 8, 9, 9].forEach((value, index) => {
+      const address = index * 8;
+      if (address + 8 <= this.size) this.view.setFloat64(address, value, true);
+    });
   }
 
   readUInt32(address) {

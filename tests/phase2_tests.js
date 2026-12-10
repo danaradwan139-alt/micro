@@ -32,6 +32,36 @@
     }
   });
 
+  run('Tomasulo keeps R0 constant zero', function () {
+    const engine = makeEngine('ADDI R0,R0,#9\nADDI R1,R0,#1');
+    engine.preloadRegisters({ R0: 12 });
+    if (engine.registerR[0] !== 0) throw new Error('R0 preload changed the constant-zero register');
+    runToEnd(engine);
+    if (engine.registerR[0] !== 0 || engine.registerR[1] !== 1) {
+      throw new Error('R0 was writable or did not read as zero');
+    }
+  });
+
+  run('Tomasulo instruction queue obeys configured capacity and refills', function () {
+    const config = new Config();
+    config.rsSizes.queue = 5;
+    config.validate();
+    const parsed = new AssemblyParser().parse(
+      'ADDI R1,R0,#1\nADDI R2,R0,#2\nADDI R3,R0,#3\nADDI R4,R0,#4\nADDI R5,R0,#5\n' +
+      'ADDI R6,R0,#6\nADDI R7,R0,#7\nADDI R8,R0,#8\nADDI R9,R0,#9\nADDI R10,R0,#10'
+    );
+    const memory = new Memory(config.memorySize);
+    const engine = new Tomasulo(parsed.instructions, config, memory, new Cache(memory, config));
+    if (engine.queue.length !== 5) throw new Error('initial queue did not respect configured capacity');
+    for (let cycle = 1; cycle <= 5; cycle++) {
+      engine.step();
+      if (engine.queue.length > 5) throw new Error('queue exceeded configured capacity');
+      if (engine.dynamic.length !== cycle) throw new Error('one instruction did not issue on cycle ' + cycle);
+    }
+    runToEnd(engine);
+    if (engine.dynamic.length !== 10) throw new Error('not all instructions were fetched and issued');
+  });
+
   run('Tomasulo RAW chain', function () {
     const engine = makeEngine('ADDI R1,R0,#5\nADDI R2,R1,#3\nADDI R3,R2,#1');
     runToEnd(engine);
@@ -85,6 +115,40 @@
     const engine = makeEngine('ADDI R1,R0,#16\nADDI R2,R0,#32\nL.D F0,0(R1)\nL.D F2,0(R2)');
     runToEnd(engine);
     if (engine.loadBuffers.some((row) => row.busy)) throw new Error('loads did not finish');
+  });
+
+  run('Tomasulo starts at most two independent memory operations per cycle', function () {
+    const engine = makeEngine('L.D F0,0(R0)\nL.D F2,16(R0)\nL.D F4,32(R0)');
+    engine.instructions.forEach((ins, index) => {
+      if (!engine.issue(ins, { pc: index, fetchOrder: index + 1, iteration: 0 })) {
+        throw new Error('independent load failed to issue');
+      }
+    });
+    engine.startMemoryOperations();
+    const active = engine.loadBuffers.filter((station) => station.state === 'MEM').length;
+    if (active !== 2) throw new Error('expected two independent loads to start, got ' + active);
+    if (engine.loadBuffers.filter((station) => station.state === 'MEM_READY').length !== 1) {
+      throw new Error('third load should wait for a memory execution slot');
+    }
+    engine.startMemoryOperations();
+    if (engine.loadBuffers.filter((station) => station.state === 'MEM').length !== 2) {
+      throw new Error('more than two memory operations executed simultaneously');
+    }
+    engine.loadBuffers.find((station) => station.state === 'MEM').remaining = 1;
+    engine.progressAndFinish();
+    engine.startMemoryOperations();
+    if (engine.loadBuffers.filter((station) => station.state === 'MEM').length !== 2) {
+      throw new Error('waiting load did not start after a memory slot became free');
+    }
+
+    const sameBlock = makeEngine('L.D F0,0(R0)\nL.D F2,8(R0)');
+    sameBlock.instructions.forEach((ins, index) => {
+      sameBlock.issue(ins, { pc: index, fetchOrder: index + 1, iteration: 0 });
+    });
+    sameBlock.startMemoryOperations();
+    if (sameBlock.loadBuffers.filter((station) => station.state === 'MEM').length !== 1) {
+      throw new Error('operations to the same cache block executed simultaneously');
+    }
   });
 
   run('Tomasulo cache repeated access', function () {

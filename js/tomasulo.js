@@ -18,6 +18,7 @@ class Tomasulo {
     this.error = null;
     this.logs = [];
     this.queue = [];
+    this.fetchPc = 0;
     this.dynamic = [];
     this.history = [];
     this.registerR = new Array(32).fill(0);
@@ -30,14 +31,12 @@ class Tomasulo {
     this.predictorBits = 3;
     this.branchMispredictions = 0;
     this.flushes = 0;
-    this.instructions.forEach((ins, pc) => this.queue.push(this.makeQueueEntry(pc)));
-    this.pc = this.queue.length ? this.queue[0].pc : 0;
-
     this.fpAdd = this.makeStations('FPADD', 'Add', this.config.rsSizes.fpAdd);
     this.fpMul = this.makeStations('FPMUL', 'Mult', this.config.rsSizes.fpMul);
     this.intStations = this.makeStations('INT', 'Int', this.config.rsSizes.int);
     this.loadBuffers = this.makeStations('LOAD', 'Load', this.config.rsSizes.load);
     this.storeBuffers = this.makeStations('STORE', 'Store', this.config.rsSizes.store);
+    this.fillQueue();
   }
 
   makeStations(group, prefix, count) {
@@ -63,11 +62,18 @@ class Tomasulo {
   }
 
   makeQueueFrom(pc) {
-    const entries = [];
-    for (let index = pc; index < this.instructions.length; index++) {
-      entries.push(this.makeQueueEntry(index));
+    this.queue = [];
+    this.fetchPc = pc;
+    this.fillQueue();
+  }
+
+  fillQueue() {
+    const capacity = this.config.rsSizes.queue;
+    while (this.queue.length < capacity && this.fetchPc < this.instructions.length) {
+      this.queue.push(this.makeQueueEntry(this.fetchPc));
+      this.fetchPc++;
     }
-    return entries;
+    this.pc = this.queue.length ? this.queue[0].pc : this.instructions.length;
   }
 
   preloadRegisters(regs) {
@@ -80,6 +86,7 @@ class Tomasulo {
       if (kind === 'R') this.registerR[index] = regs[name];
       else this.registerF[index] = regs[name];
     });
+    this.registerR[0] = 0;
   }
 
   log(message) {
@@ -90,6 +97,7 @@ class Tomasulo {
     return {
       cycle: this.cycle,
       pc: this.pc,
+      fetchPc: this.fetchPc,
       registerR: this.registerR.slice(),
       registerF: this.registerF.slice(),
       qiR: this.qiR.slice(),
@@ -247,9 +255,16 @@ class Tomasulo {
   }
 
   startMemoryOperations() {
-    let memoryStarts = 0;
+    let activeOperations = 0;
+    const activeBlocks = new Set();
+    this.loadBuffers.concat(this.storeBuffers).forEach((station) => {
+      if (station.busy && station.state === 'MEM') {
+        activeOperations++;
+        activeBlocks.add(Math.floor(station.address / this.config.blockSize));
+      }
+    });
     this.loadBuffers.slice().sort((a, b) => a.uid - b.uid).forEach((station) => {
-      if (memoryStarts >= 2 || !station.busy || station.state !== 'MEM_READY') return;
+      if (activeOperations >= 2 || !station.busy || station.state !== 'MEM_READY') return;
       if (this.hasOlderUnresolvedBranch(station.uid)) {
         this.log('Wrong-path wait: load ' + station.uid + ' is blocked by an unresolved older branch');
         return;
@@ -260,6 +275,8 @@ class Tomasulo {
         this.error = error.message;
         throw error;
       }
+      const block = Math.floor(station.address / this.config.blockSize);
+      if (activeBlocks.has(block)) return;
       const cacheResult = this.cache.read(station.address, station.addressSize);
       station.remaining = cacheResult.latency;
       station.state = 'MEM';
@@ -276,12 +293,13 @@ class Tomasulo {
       } else {
         station.loadValue = null;
       }
-      memoryStarts++;
+      activeOperations++;
+      activeBlocks.add(block);
       this.log((cacheResult.hit ? 'Cache HIT' : 'Cache MISS') + ': load ' + station.address);
     });
 
     this.storeBuffers.slice().sort((a, b) => a.uid - b.uid).forEach((station) => {
-      if (memoryStarts >= 2 || !station.busy || station.state !== 'MEM_READY') return;
+      if (activeOperations >= 2 || !station.busy || station.state !== 'MEM_READY') return;
       if (this.hasOlderUnresolvedBranch(station.uid)) {
         this.log('Wrong-path wait: store ' + station.uid + ' is blocked by an unresolved older branch');
         return;
@@ -305,6 +323,8 @@ class Tomasulo {
         this.error = error.message;
         throw error;
       }
+      const block = Math.floor(station.address / this.config.blockSize);
+      if (activeBlocks.has(block)) return;
       const cacheResult = this.cache.write(station.address, bytes);
       station.remaining = cacheResult.latency;
       station.state = 'MEM';
@@ -312,7 +332,8 @@ class Tomasulo {
       station.note = cacheResult.hit ? 'HIT' : 'MISS';
       const record = this.dynamic.find((item) => item.uid === station.uid);
       if (record) record.execStart = this.cycle;
-      memoryStarts++;
+      activeOperations++;
+      activeBlocks.add(block);
       this.log((cacheResult.hit ? 'Cache HIT' : 'Cache MISS') + ': store ' + station.address);
     });
   }
@@ -421,6 +442,11 @@ class Tomasulo {
     const outcome = branch.branchTaken ? 'taken' : 'not taken';
     const predicted = branch.predictedTaken ? 'taken' : 'not taken';
     const mispredicted = branch.predictedTaken !== branch.branchTaken;
+    if (record) {
+      record.predictedTaken = branch.predictedTaken;
+      record.taken = branch.branchTaken;
+      record.resolvedCycle = this.cycle;
+    }
 
     if (branch.branchTaken) this.predictorBits = Math.min(3, this.predictorBits + 1);
     else this.predictorBits = Math.max(0, this.predictorBits - 1);
@@ -469,14 +495,8 @@ class Tomasulo {
       });
     });
 
-    if (branch.fetchOrder !== undefined) {
-      this.queue = this.queue.filter((entry) => entry.fetchOrder <= branch.fetchOrder);
-    }
-
     this.rebuildQi();
-    this.pc = branch.branchTaken ? branch.target : branch.pc + 1;
-    this.queue = this.makeQueueFrom(this.pc);
-    this.pc = this.queue.length ? this.queue[0].pc : this.instructions.length;
+    this.makeQueueFrom(branch.branchTaken ? branch.target : branch.pc + 1);
     this.flushedThisCycle = true;
     this.log('Flush complete: PC set to ' + this.pc);
   }
@@ -508,9 +528,9 @@ class Tomasulo {
     if (!this.issue(entry.ins, entry)) return;
     this.queue.shift();
     if ((entry.ins.op === 'BEQ' || entry.ins.op === 'BNE') && entry.predictedTaken) {
-      this.queue = this.makeQueueFrom(entry.nextPc);
+      this.makeQueueFrom(entry.nextPc);
     }
-    this.pc = this.queue.length ? this.queue[0].pc : this.instructions.length;
+    this.fillQueue();
   }
 
   issue(ins, metadata) {
@@ -561,8 +581,9 @@ class Tomasulo {
     station.branchTaken = null;
 
     const iteration = metadata.iteration || 0;
-    const record = { uid: uid, text: ins.text, pc: ins.pc, iteration: iteration, issue: this.cycle,
-      execStart: null, execEnd: null, write: null, flushed: false, note: '' };
+    const record = { uid: uid, text: ins.text, op: ins.op, pc: ins.pc, iteration: iteration, issue: this.cycle,
+      execStart: null, execEnd: null, write: null, flushed: false, note: '',
+      predictedTaken: metadata.predictedTaken };
     this.dynamic.push(record);
 
     if (isLoad) {

@@ -17,7 +17,8 @@ class Config {
       fpMul: 2,
       int: 3,
       load: 3,
-      store: 3
+      store: 3,
+      queue: 8
     };
     this.cacheSize = 64;
     this.blockSize = 16;

@@ -51,6 +51,20 @@
     if (engine.registerR[3] !== 0 || engine.registerR[4] !== 5) throw new Error('branch result wrong');
   });
 
+  run('Pipeline dynamic predictor updates when branch resolves', function () {
+    const engine = makeEngine('BNE R0,R0,NEXT\nNEXT:\nADDI R1,R0,#1');
+    engine.setOptions({ branchPolicy: 'dynamic' });
+    const branch = engine.dynamic.find((record) => record.op === 'BNE');
+    if (engine.predictorBits !== 3) throw new Error('predictor should start at 11');
+    if (!branch || branch.predictedTaken !== true || branch.taken !== false) {
+      throw new Error('branch did not use the global 2-bit prediction counter');
+    }
+    while (engine.cycle < branch.resolvedIn) engine.step();
+    if (engine.predictorBits !== 2 || branch.resolvedCycle !== engine.cycle) {
+      throw new Error('counter did not update at branch resolution');
+    }
+  });
+
   run('Pipeline loop taken then not-taken', function () {
     const engine = makeEngine('ADDI R1,R0,#0\nADDI R2,R0,#3\nLOOP:\nADDI R1,R1,#1\nBNE R1,R2,LOOP');
     runToEnd(engine);

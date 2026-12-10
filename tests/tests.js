@@ -54,8 +54,19 @@
     memory.seedRandom(123);
     for (let i = 0; i < 64; i += 8) {
       const value = memory.readDouble(i);
-      if (value < 1 || value >= 10) throw new Error('seeded value out of range');
+      if (value < 1 || value > 10) throw new Error('seeded value out of range');
     }
+  });
+
+  run('memory initializes the specified doubles at byte addresses', function () {
+    const memory = new Memory(80);
+    memory.seedRandom(123);
+    const expected = [4, 2, 3, 6, 5, 10, 7, 8, 9, 9];
+    expected.forEach(function (value, index) {
+      const address = index * 8;
+      if (memory.readDouble(address) !== value) throw new Error('wrong double at byte address ' + address);
+      if (memory.readBytes(address, 8).length !== 8) throw new Error('double did not occupy eight bytes');
+    });
   });
 
   run('cache hit miss write-back', function () {

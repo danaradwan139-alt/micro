@@ -251,6 +251,7 @@ class Pipeline {
     this.hazards = [];
     this.pcVisits = {};
     this.predictorBits = 3;
+    let schedulePredictorBits = 3;
     this.branchMispredictions = 0;
     this.flushes = 0;
     this.error = null;
@@ -425,8 +426,7 @@ class Pipeline {
           if (opt.branchPolicy === 'predict-taken') predicted = true;
           else if (opt.branchPolicy === 'predict-not-taken') predicted = false;
           else {
-            predicted = this.predictorBits >= 2;
-            this.predictorBits = taken ? Math.min(3, this.predictorBits + 1) : Math.max(0, this.predictorBits - 1);
+            predicted = schedulePredictorBits >= 2;
           }
           record.predictedTaken = predicted;
           let note = 'Predicted ' + (predicted ? 'taken' : 'not taken') + ', resolved ' +
@@ -455,6 +455,9 @@ class Pipeline {
           }
           record.note = this.appendNote(record.note, note);
         }
+        schedulePredictorBits = taken
+          ? Math.min(3, schedulePredictorBits + 1)
+          : Math.max(0, schedulePredictorBits - 1);
       }
 
       this.dynamic.push(record);
@@ -604,7 +607,15 @@ class Pipeline {
         if (record.destKind === 'R' && record.destIndex !== 0) this.registerR[record.destIndex] = record.writeValue;
         if (record.destKind === 'F') this.registerF[record.destIndex] = record.writeValue;
       }
-      if (record.resolvedIn === this.cycle) this.log('"' + record.text + '": ' + record.note);
+      if (record.resolvedIn === this.cycle) {
+        if (record.op === 'BEQ' || record.op === 'BNE' || record.op === 'BEQZ' || record.op === 'BNEZ') {
+          this.predictorBits = record.taken
+            ? Math.min(3, this.predictorBits + 1)
+            : Math.max(0, this.predictorBits - 1);
+          record.resolvedCycle = this.cycle;
+        }
+        this.log('"' + record.text + '": ' + record.note);
+      }
     });
 
     this.hazards.forEach((h) => { if (h.cycle === this.cycle) this.log(h.message); });
