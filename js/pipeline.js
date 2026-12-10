@@ -8,8 +8,8 @@
  *   Exercise 1C  full forwarding, predict NOT taken, branch resolved in ID ... 'ex1c'
  *   Exercise 1D  full forwarding, predict taken, branch resolved in ID ....... 'ex1d'
  *   Exercise 2   multi-cycle FP units (MUL.D = M1..M7, ADD.D = A1..A4), in-order issue,
- *                out-of-order completion; WB-port (structural) and WAW hazards are
- *                detected and reported exactly as in the solution ........ 'ex2'
+ *                pipelined execution and in-order writeback; WB-port (structural) and
+ *                WAW hazards are detected and reported exactly as in the solution ... 'ex2'
  *
  * Timing rules (they reproduce every table of the assignment):
  *   IF(i)  = max(IF(i-1)+1, ID(i-1), redirect)    IF is busy until i-1 enters ID
@@ -247,6 +247,13 @@ class Pipeline {
     const resolveInID = opt.branchResolveStage === 'ID';
 
     this.cache.reset();
+    this.workMemory = this.memory.snapshot();
+    let timingCache = null;
+    if (!opt.idealMemory) {
+      const timingMemory = new Memory(this.memory.size);
+      timingMemory.bytes.set(this.workMemory);
+      timingCache = new Cache(timingMemory, this.config);
+    }
     this.dynamic = [];
     this.hazards = [];
     this.pcVisits = {};
@@ -263,10 +270,11 @@ class Pipeline {
     const lastWriter = { R: new Array(32).fill(null), F: new Array(32).fill(null) };
     const wbPortUsed = new Set();
     const unitFreeAt = {};
+    const memoryOperations = [];
+    let previousWbCycle = 0;
     let prevIF = 0;
     let prevID = 0;
     let prevEX = 0;
-    let lastIntMemEnd = 0;
     let fetchAt = 0;
     let pc = 0;
     let uid = 1;
@@ -318,17 +326,18 @@ class Pipeline {
       let size = null;
       let loadValue = null;
       let storeValue = null;
-      let cacheResult = null;
+      let storeBytes = null;
       if (cls === 'load' || cls === 'store') {
         address = this.currentRegisterValue('R', d.base.index) + d.offset;
         size = d.info.size;
         try {
+          this.memory.checkAlignment(address, size);
           if (cls === 'load') {
-            cacheResult = this.cache.read(address, size);
-            loadValue = this.decodeBytes(cacheResult && cacheResult.bytes, d.op);
+            loadValue = this.decodeBytes(this.workMemory.subarray(address, address + size), d.op);
           } else {
             storeValue = this.currentRegisterValue(d.data.kind, d.data.index);
-            cacheResult = this.cache.write(address, this.encodeBytes(storeValue, d.op, size));
+            storeBytes = this.encodeBytes(storeValue, d.op, size);
+            this.workMemory.set(storeBytes, address);
           }
         } catch (error) {
           throw new Error('Pipeline memory access on line ' + ins.line + ': ' + error.message);
@@ -349,16 +358,32 @@ class Pipeline {
 
       // ---- MEM (FP results bypass the memory port, like Exercise 2 cycle 10)
       let memStart = exEnd + 1;
-      if (cls !== 'fp') memStart = Math.max(memStart, lastIntMemEnd + 1);
+      const isMemoryOperation = cls === 'load' || cls === 'store';
+      if (isMemoryOperation) {
+        memoryOperations.forEach((older) => {
+          const sameAddress = older.address === address;
+          const conflicts = cls === 'store' || older.kind === 'store';
+          if (sameAddress && conflicts && older.end >= memStart) {
+            memStart = Math.max(memStart, older.end + 1);
+          }
+        });
+      }
+
       let memLength = 1;
-      if (!opt.idealMemory && cacheResult && cacheResult.latency > 1) memLength = cacheResult.latency;
+      if (isMemoryOperation && timingCache) {
+        while (timingCache.clock < memStart - 1) timingCache.advanceCycle();
+        const cacheResult = cls === 'load'
+          ? timingCache.read(address, size)
+          : timingCache.write(address, storeBytes);
+        if (cacheResult && cacheResult.latency > 1) memLength = cacheResult.latency;
+      }
       const memEnd = memStart + memLength - 1;
       const memCycles = [];
       for (let c = memStart; c <= memEnd; c++) memCycles.push(c);
-      if (cls !== 'fp') lastIntMemEnd = memEnd;
+      if (isMemoryOperation) memoryOperations.push({ address: address, kind: cls, end: memEnd });
 
       // ---- WB
-      let wbCycle = memEnd + 1;
+      let wbCycle = Math.max(memEnd + 1, previousWbCycle);
       const writesRegister = d.dest && !(d.dest.kind === 'R' && d.dest.index === 0);
       let wawWith = null;
       if (writesRegister) {
@@ -375,6 +400,7 @@ class Pipeline {
         if (d.dest.kind === 'R') this.finalRegisterR[d.dest.index] = writeValue;
         else this.finalRegisterF[d.dest.index] = writeValue;
       }
+      previousWbCycle = wbCycle;
 
       const stallCycles = [];
       for (let c = ifCycle + 1; c < idCycle; c++) stallCycles.push(c);

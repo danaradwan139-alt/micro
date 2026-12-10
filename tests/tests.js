@@ -97,4 +97,27 @@
     if (!write.hit) throw new Error('write should hit');
     cache.flush();
   });
+
+  run('cache writes are preserved during a pending fill', function () {
+    const config = new Config();
+    const memory = new Memory(64);
+    memory.writeDouble(0, 1.25);
+    const cache = new Cache(memory, config);
+    if (cache.read(0, 8).hit) throw new Error('first access should miss');
+    const first = new Uint8Array(8);
+    new DataView(first.buffer).setFloat64(0, 7.5, true);
+    const second = new Uint8Array(8);
+    new DataView(second.buffer).setFloat64(0, 9.25, true);
+    cache.write(0, first);
+    cache.write(8, second);
+    const cached = cache.peek(0, 8);
+    if (new DataView(cached.buffer).getFloat64(0, true) !== 7.5) {
+      throw new Error('pending-fill write was not applied to its cache line');
+    }
+    for (let cycle = 0; cycle < config.hitLatency + config.missPenalty; cycle++) cache.advanceCycle();
+    cache.flush();
+    if (memory.readDouble(0) !== 7.5 || memory.readDouble(8) !== 9.25) {
+      throw new Error('pending-fill writes were not preserved through write-back');
+    }
+  });
 }());

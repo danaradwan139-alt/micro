@@ -113,8 +113,8 @@ Pipeline schedule is built in program order:
 - ID follows IF and prior instruction scheduling.
 - EX starts after ID and required forwarded source values.
 - EX occupies the configured operation latency.
-- Loads and stores use the cache and a single in-order memory port.
-- WB uses a single write port and is delayed for destination WAW ordering.
+- Loads and stores use the cache; memory waits follow the configured address-dependency rules.
+- Architectural writeback follows program order. The configured write-port policy either reports same-cycle conflicts or stalls them.
 
 FP operations, including `DIV.D`, are pipelined. The timing grid reveals completed cycles as the user steps.
 
@@ -162,6 +162,10 @@ Tomasulo permits younger instructions to issue and execute behind an unresolved 
 The regular pipeline is in-order and resolves the branch in its functional schedule. A correct prediction has no penalty; after a misprediction, the next correct instruction fetches after the branch's EX end. Wrong-path pipeline instructions are not displayed.
 
 ## Memory Address Clashes
+
+The Regular Pipeline applies the course's exact-address rules using each instruction's numeric effective address (`base + offset`). A load waits only for older, incomplete stores at that same address; older loads do not block it. A store waits for older, incomplete loads or stores at that same address. Different effective addresses do not create a memory dependency, and a waiting operation can proceed once the conflicting operation completes.
+
+Tomasulo uses its separate byte-range memory-ordering checks:
 
 Memory dependencies are checked using half-open byte ranges:
 

@@ -85,7 +85,7 @@ All FP operations, including division, are pipelined. A new FP operation can ent
 
 Non-memory instructions use one MEM cycle.
 
-Loads and stores use a cache access on the single in-order memory port.
+Loads and stores use the cache. Their effective addresses are compared against older, incomplete memory instructions using the course's exact-address dependency rules; independent addresses may overlap.
 
 Cache latency is:
 
@@ -94,27 +94,28 @@ Cache latency is:
 
 The MEM cycle array repeats for the complete cache latency.
 
-The memory port is serial:
+Memory dependency waits are:
 
 ```text
-MEM start >= previousMemoryOperation.MEM end + 1
+LOAD: wait only for an older STORE at the same effective address
+STORE: wait for an older LOAD or STORE at the same effective address
 ```
 
 ## WB Scheduling
 
-WB is the first free write port cycle after MEM:
+WB cannot precede the previous instruction's WB:
 
 ```text
-WB = max(MEM end + 1, previousGlobalWB + 1)
+WB = max(MEM end + 1, previousInstructionWB)
 ```
 
-For a destination register, WB must also be after the previous WB to the same destination:
+The scheduler retains each result until its program-order WB. In `detect` mode, multiple writers may share a cycle and are applied in program order while a structural hazard is reported. In `stall` mode, the write port and repeated destinations are separated into distinct cycles.
 
 ```text
-WB = max(WB, previousWriteToDestination + 1)
+stall mode: WB > previousWriteToDestination
 ```
 
-This prevents WAW hazards and write-port conflicts.
+This keeps WAW results architecturally ordered without disabling pipelined FP execution.
 
 R0 is never written.
 

@@ -85,12 +85,15 @@ class Cache {
     const pending = this.findFill(blockNumber);
     if (pending) {
       const lineIndex = this.findLine(blockNumber);
-      const offset = address % this.blockSize;
-      const bytes = lineIndex === -1
-        ? null
-        : this.lines[lineIndex].data.slice(offset, offset + size);
-      this.lastAccess = { address: address, blockNumber: blockNumber, type: 'read', hit: false, fillWait: pending.remaining, line: lineIndex };
-      return { hit: false, fillWait: pending.remaining, latency: pending.remaining, bytes: bytes, line: lineIndex };
+      if (lineIndex !== -1) {
+        const line = this.lines[lineIndex];
+        line.lru = ++this.lruCounter;
+        const offset = address % this.blockSize;
+        const bytes = line.data.slice(offset, offset + size);
+        this.lastAccess = { address: address, blockNumber: blockNumber, type: 'read', hit: false, fillWait: pending.remaining, line: lineIndex };
+        return { hit: false, fillWait: pending.remaining, latency: pending.remaining, bytes: bytes, line: lineIndex };
+      }
+      this.fills.delete(blockNumber);
     }
     let lineIndex = this.findLine(blockNumber);
     if (lineIndex !== -1) {
@@ -127,8 +130,16 @@ class Cache {
     const blockNumber = Math.floor(address / this.blockSize);
     const pending = this.findFill(blockNumber);
     if (pending) {
-      this.lastAccess = { address: address, blockNumber: blockNumber, type: 'write', hit: false, fillWait: pending.remaining };
-      return { hit: false, fillWait: pending.remaining, latency: pending.remaining };
+      const lineIndex = this.findLine(blockNumber);
+      if (lineIndex !== -1) {
+        const line = this.lines[lineIndex];
+        line.data.set(bytes, address % this.blockSize);
+        line.dirty = true;
+        line.lru = ++this.lruCounter;
+        this.lastAccess = { address: address, blockNumber: blockNumber, line: lineIndex, type: 'write', hit: false, fillWait: pending.remaining };
+        return { hit: false, fillWait: pending.remaining, latency: pending.remaining, line: lineIndex };
+      }
+      this.fills.delete(blockNumber);
     }
     let lineIndex = this.findLine(blockNumber);
     if (lineIndex !== -1) {
@@ -179,6 +190,7 @@ class Cache {
       const base = evicted.tag * this.blockSize;
       this.memory.writeBytes(base, evicted.data);
     }
+    this.fills.delete(evicted.tag);
     evicted.valid = false;
     evicted.dirty = false;
     evicted.tag = -1;
