@@ -249,4 +249,112 @@
       throw new Error('two stores in the same cache block were both started');
     }
   });
+
+  run('Tomasulo STORE starts the cycle after LOAD CDB broadcast', function () {
+    const engine = makeEngine('L.D F2,0(R0)\nS.D F2,16(R0)');
+    runToEnd(engine);
+    const load = engine.dynamic.find((record) => record.op === 'L.D');
+    const store = engine.dynamic.find((record) => record.op === 'S.D');
+    if (!load || !store || store.execStart !== load.write + 1) {
+      throw new Error('STORE did not start on the cycle after LOAD CDB write');
+    }
+  });
+
+  run('Tomasulo initially-ready ADD and STORE operands keep existing timing', function () {
+    const engine = makeEngine('ADD.D F2,F0,F4\nS.D F6,16(R0)');
+    engine.registerF[0] = 1;
+    engine.registerF[4] = 2;
+    engine.registerF[6] = 3.5;
+    runToEnd(engine);
+    const add = engine.dynamic.find((record) => record.op === 'ADD.D');
+    const store = engine.dynamic.find((record) => record.op === 'S.D');
+    if (add.execStart !== add.issue + 1) {
+      throw new Error('initially-ready ADD scheduling changed');
+    }
+    if (store.execStart !== store.issue + 1) {
+      throw new Error('initially-ready STORE scheduling changed');
+    }
+  });
+
+  run('Tomasulo ADD and MUL dependencies start after CDB wake cycle', function () {
+    const engine = makeEngine('ADD.D F2,F0,F4\nMUL.D F6,F2,F8');
+    engine.registerF[0] = 1;
+    engine.registerF[4] = 2;
+    engine.registerF[8] = 3;
+    runToEnd(engine);
+    const add = engine.dynamic.find((record) => record.op === 'ADD.D');
+    const mul = engine.dynamic.find((record) => record.op === 'MUL.D');
+    if (mul.execStart !== add.write + 1) {
+      throw new Error('MUL did not start in the cycle after ADD CDB broadcast');
+    }
+  });
+
+  run('Tomasulo STORE stalls behind older LOAD at the same address', function () {
+    const engine = makeEngine('L.D F0,0(R0)\nS.D F2,0(R0)');
+    engine.registerF[2] = 3.5;
+    if (!engine.issue(engine.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 })) {
+      throw new Error('LOAD failed to issue');
+    }
+    if (engine.issue(engine.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 })) {
+      throw new Error('STORE issued while older LOAD was incomplete');
+    }
+  });
+
+  run('Tomasulo LOAD stalls behind older STORE at the same address', function () {
+    const engine = makeEngine('S.D F0,0(R0)\nL.D F2,0(R0)');
+    engine.registerF[0] = 3.5;
+    if (!engine.issue(engine.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 })) {
+      throw new Error('STORE failed to issue');
+    }
+    if (engine.issue(engine.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 })) {
+      throw new Error('LOAD issued while older STORE was incomplete');
+    }
+  });
+
+  run('Tomasulo example STORE waits until older LOAD is complete', function () {
+    const engine = makeEngine('L.D F0,0(R1)\nMUL.D F2,F0,F4\nADD.D F2,F2,F6\nS.D F2,0(R1)');
+    engine.preloadRegisters({ R1: 0 });
+    engine.registerF[4] = 2;
+    engine.registerF[6] = 3;
+    runToEnd(engine);
+    const load = engine.dynamic.find((record) => record.op === 'L.D');
+    const store = engine.dynamic.find((record) => record.op === 'S.D');
+    if (!load || !store || store.issue <= load.write) {
+      throw new Error('STORE issued before older LOAD CDB completion: ' + JSON.stringify({ load: load, store: store }));
+    }
+  });
+
+  run('Tomasulo memory ordering compares exact effective addresses', function () {
+    const sameLoadStore = makeEngine('L.D F0,0(R1)\nS.D F2,0(R1)');
+    sameLoadStore.preloadRegisters({ R1: 16 });
+    sameLoadStore.registerF[2] = 5;
+    sameLoadStore.issue(sameLoadStore.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 });
+    if (sameLoadStore.issue(sameLoadStore.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 })) {
+      throw new Error('STORE with the same address issued behind an incomplete LOAD');
+    }
+
+    const diffLoadStore = makeEngine('L.D F0,0(R1)\nS.D F2,8(R1)');
+    diffLoadStore.preloadRegisters({ R1: 16 });
+    diffLoadStore.registerF[2] = 5;
+    diffLoadStore.issue(diffLoadStore.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 });
+    if (!diffLoadStore.issue(diffLoadStore.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 })) {
+      throw new Error('STORE with a different address was stalled');
+    }
+
+    const sameStoreLoad = makeEngine('S.D F0,0(R1)\nL.D F2,0(R1)');
+    sameStoreLoad.preloadRegisters({ R1: 16 });
+    sameStoreLoad.registerF[0] = 5;
+    sameStoreLoad.issue(sameStoreLoad.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 });
+    if (sameStoreLoad.issue(sameStoreLoad.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 })) {
+      throw new Error('LOAD with the same address issued behind an incomplete STORE');
+    }
+
+    const diffStoreLoad = makeEngine('S.D F0,0(R1)\nL.D F2,8(R1)');
+    diffStoreLoad.preloadRegisters({ R1: 16 });
+    diffStoreLoad.registerF[0] = 5;
+    diffStoreLoad.issue(diffStoreLoad.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 });
+    if (!diffStoreLoad.issue(diffStoreLoad.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 })) {
+      throw new Error('LOAD with a different address was stalled');
+    }
+  });
 })();

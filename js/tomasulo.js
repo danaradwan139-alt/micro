@@ -307,6 +307,7 @@ class Tomasulo {
         return;
       }
       if (!station.dataReady) return;
+      if (station.valueReadyCycle !== null && this.cycle <= station.valueReadyCycle) return;
       let bytes;
       try {
         station.address = this.checkAddress(station.address, station.addressSize);
@@ -568,6 +569,7 @@ class Tomasulo {
     station.uid = uid;
     station.issueCycle = this.cycle;
     station.issueReadyCycle = this.cycle;
+    station.valueReadyCycle = null;
     station.state = 'WAIT';
     station.execStart = null;
     station.execEnd = null;
@@ -624,10 +626,10 @@ class Tomasulo {
       .filter((station) => station.busy && station.uid < this.nextUid);
     for (let i = 0; i < olderMemory.length; i++) {
       const older = olderMemory[i];
-      const isConflictCandidate = !isLoad || older.group === 'STORE';
-      const isComplete = older.state === 'DONE' || older.state === 'DONE_WRITE';
-      if (isConflictCandidate && !isComplete &&
-          this.rangesOverlap(address, size, older.address, older.addressSize)) {
+      const isConflictCandidate = isLoad ? older.group === 'STORE' : true;
+      const record = this.dynamic.find((item) => item.uid === older.uid);
+      const isComplete = older.state === 'DONE_WRITE' && (!record || record.write !== this.cycle);
+      if (isConflictCandidate && !isComplete && older.address !== null && address === older.address) {
         this.log('Address-clash wait: ' + (isLoad ? 'load' : 'store') + ' cannot issue before older memory operation ' + older.uid + ' completes');
         return false;
       }

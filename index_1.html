@@ -110,16 +110,23 @@
           </div>
           <p id="sampleDesc" class="hint"></p>
 
+          <div class="program-editor-heading">
+            <h3 class="sub">Assembly file</h3>
+            <div class="program-editor-actions">
+              <button id="programEdit" type="button" class="program-edit" title="Enable editing of the assembly file">Edit</button>
+              <button id="programSave" type="button" class="program-save" title="Save and assemble the assembly file" disabled>Save</button>
+            </div>
+          </div>
+
           <div class="editor">
             <pre id="gutter" class="gutter" aria-hidden="true">1</pre>
-            <textarea id="programText" spellcheck="false" wrap="off" aria-label="Assembly program"></textarea>
+            <textarea id="programText" spellcheck="false" wrap="off" aria-label="Assembly program" readonly></textarea>
           </div>
 
           <div class="listing-heading">
             <h3 class="sub">Instruction listing</h3>
             <div class="listing-actions">
               <button id="listingToggle" type="button" class="listing-toggle" title="Minimize instruction listing" aria-expanded="true">−</button>
-              <button id="listingEdit" type="button" class="listing-edit" title="Edit program text">Edit</button>
             </div>
           </div>
           <div id="programListing" class="listing"></div>

@@ -272,8 +272,10 @@
       render();
       if (!silent) toast('Assembled ' + parsedProgram.instructions.length + ' instructions · ' +
         (ui.mode === 'pipeline' ? 'regular pipeline' : 'Tomasulo') + ' mode', 'ok');
+      return true;
     } catch (error) {
       showError(error);
+      return false;
     }
   }
 
@@ -1297,7 +1299,10 @@
     byId('registerEditDialog').addEventListener('close', () => { editingRegister = null; });
 
     const editor = byId('programText');
-    editor.addEventListener('input', updateGutter);
+    editor.addEventListener('input', () => {
+      updateGutter();
+      byId('programSave').disabled = false;
+    });
     editor.addEventListener('scroll', () => { byId('gutter').scrollTop = editor.scrollTop; });
 
     const select = byId('sampleSelect');
@@ -1325,10 +1330,18 @@
       button.title = collapsed ? 'Maximize instruction listing' : 'Minimize instruction listing';
       button.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
     });
-    byId('listingEdit').addEventListener('click', () => {
+    byId('programEdit').addEventListener('click', () => {
       const editor = byId('programText');
+      editor.readOnly = false;
+      byId('programSave').disabled = false;
       editor.scrollIntoView({ block: 'center', behavior: 'smooth' });
       editor.focus();
+    });
+    byId('programSave').addEventListener('click', () => {
+      const editor = byId('programText');
+      if (!assemble(false)) return;
+      editor.readOnly = true;
+      byId('programSave').disabled = true;
     });
   }
 
