@@ -527,16 +527,11 @@
     (snap.logs || []).filter((l) => /CDB conflict/.test(l.message)).forEach((l) => {
       html += '<div class="cdb-warn">&#9888; ' + esc(l.message) + ' <span style="font-weight:400">(oldest instruction wins)</span></div>';
     });
-    const writers = dyn.filter((r) => r.write === cycle && !r.flushed);
+    const writers = dyn.filter((r) => r.write === cycle && !r.flushed && STORE_OPS.indexOf(opOf(r.text)) === -1);
     writers.forEach((r) => {
-      const op = opOf(r.text);
-      if (STORE_OPS.indexOf(op) !== -1) {
-        html += '<div class="cdb-item store"><span class="arrow">&#9654;</span><span>Memory write &nbsp;<code>' + esc(r.text) + '</code></span></div>';
-      } else {
-        const destMatch = /^\S+\s+([RF]\d+)/i.exec(r.text);
-        html += '<div class="cdb-item"><span class="arrow">&#9664;</span><span>Broadcast ' +
-          (destMatch ? '<b>' + esc(destMatch[1].toUpperCase()) + '</b> ' : '') + 'from <code>' + esc(r.text) + '</code></span></div>';
-      }
+      const destMatch = /^\S+\s+([RF]\d+)/i.exec(r.text);
+      html += '<div class="cdb-item"><span class="arrow">&#9664;</span><span>Broadcast ' +
+        (destMatch ? '<b>' + esc(destMatch[1].toUpperCase()) + '</b> ' : '') + 'from <code>' + esc(r.text) + '</code></span></div>';
     });
     if (!html) html = '<div class="cdb-idle">' + (cycle === 0 ? 'Waiting for the first cycle.' : 'Bus idle this cycle.') + '</div>';
     node.innerHTML = html;
@@ -691,7 +686,8 @@
     MEM_READY: ['Mem wait', 'warn', 'Address known, waiting for ordering checks / memory port'],
     MEM: ['Memory', 'ok', 'Accessing the data cache'],
     DONE: ['Wait CDB', 'purple', 'Finished, waiting for the common data bus'],
-    DONE_WRITE: ['Wrote', 'ok', 'Result broadcast']
+    DONE_WRITE: ['Wrote', 'ok', 'Result broadcast'],
+    MEM_DONE: ['Write next', 'purple', 'Memory execution complete; write event occurs next cycle']
   };
   const GROUPS = [
     { key: 'fpAdd', title: 'FP Add / Sub', cls: 'add', kind: 'alu' },
@@ -1031,18 +1027,34 @@
         if (!station) return '<div class="memory-operation-slot empty"><span>Slot ' + (slot + 1) + '</span><strong>Available</strong><small>No memory operation is executing in this slot.</small></div>';
         const dynamic = (snap.dynamic || []).find((record) => record.uid === station.uid);
         const op = station.op || (dynamic && (dynamic.op || opOf(dynamic.text))) || 'Memory operation';
-        return '<div class="memory-operation-slot active"><span>Slot ' + (slot + 1) + ' · ' + esc(op) + '</span><strong>' +
-          esc(dynamic && dynamic.text || op + ' #' + station.uid) + '</strong><small>Byte address ' +
-          esc(String(station.address)) + ' · Cache ' + esc(station.note || 'access') +
+        const block = station.address === null ? null : Math.floor(station.address / config.blockSize);
+        const blockText = block === null ? 'address pending' : 'block ' + block;
+        return '<div class="memory-operation-slot active"><span>Slot ' + (slot + 1) + ' · UID ' + esc(String(station.uid)) + ' · ' + esc(op) + '</span><strong>' +
+          esc(dynamic && dynamic.text || op + ' #' + station.uid) + '</strong><small>Address ' +
+          esc(String(station.address)) + ' · ' + blockText + ' · ' + esc(station.note || 'Accessing cache') +
           (station.remaining > 0 ? ' · ' + station.remaining + ' cycle(s) remaining' : '') + '</small></div>';
       }).join('');
-      waitersNode.innerHTML = waiting.length
-        ? '<p><b>Waiting for a slot:</b> ' + waiting.map((station) => {
+      if (waiting.length) {
+        const activeBlocks = new Set(active.filter((station) => station.address !== null)
+          .map((station) => Math.floor(station.address / config.blockSize)));
+        waitersNode.innerHTML = '<p><b>Waiting operations:</b> ' + waiting.map((station) => {
           const dynamic = (snap.dynamic || []).find((record) => record.uid === station.uid);
-          return '<span class="memory-waiter">' + esc(dynamic && dynamic.text || (station.op || 'Memory operation') + ' #' + station.uid) +
-            ' · address ' + esc(String(station.address)) + '</span>';
-        }).join('') + '</p>'
-        : '<p>No ready memory operations are waiting for an execution slot.</p>';
+          const label = dynamic && dynamic.text || (station.op || 'Memory operation') + ' #' + station.uid;
+          let reason;
+          if (station.group === 'STORE' && (!station.dataReady || station.Qk)) {
+            reason = 'Waiting for operand' + (station.Qk ? ': producer ' + esc(station.Qk) : '');
+          } else if (active.length >= 2) {
+            reason = 'Waiting for memory slot';
+          } else if (station.address !== null && activeBlocks.has(Math.floor(station.address / config.blockSize))) {
+            reason = 'Waiting for cache block ' + Math.floor(station.address / config.blockSize);
+          } else {
+            reason = 'Ready for memory';
+          }
+          return '<span class="memory-waiter">' + esc(label) + ' · ' + reason + ' · address ' + esc(String(station.address)) + '</span>';
+        }).join('') + '</p>';
+      } else {
+        waitersNode.innerHTML = '<p>No memory operations are waiting to start.</p>';
+      }
     } else {
       const inMemory = (snap.dynamic || []).filter((record) =>
         Array.isArray(record.MEM) && record.MEM.indexOf(snap.cycle) !== -1);

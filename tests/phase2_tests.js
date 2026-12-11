@@ -170,4 +170,83 @@
     runToEnd(engine);
     if (engine.registerR[1] !== 13 || engine.registerR[2] !== 12) throw new Error('WAR/WAW result wrong');
   });
+
+  run('Tomasulo STORE write occurs one cycle after memory execution', function () {
+    const engine = makeEngine('ADDI R1,R0,#16\nS.D F0,0(R1)');
+    engine.preloadRegisters({ R1: 16 });
+    engine.registerF[0] = 7.25;
+    runToEnd(engine);
+    const store = engine.dynamic.find((record) => /S\.D/.test(record.text));
+    if (store.execEnd === null || store.write !== store.execEnd + 1) {
+      throw new Error('STORE write timing wrong: ' + JSON.stringify(store));
+    }
+  });
+
+  run('Tomasulo STORE write timing remains next-cycle for varied cache latency', function () {
+    [1, 4, 10].forEach((latency) => {
+      const engine = makeEngine('S.D F0,0(R0)');
+      engine.registerF[0] = latency + 0.5;
+      engine.cache.config.hitLatency = latency;
+      runToEnd(engine);
+      const store = engine.dynamic[0];
+      if (store.write !== store.execEnd + 1) {
+        throw new Error('STORE write did not follow execution with latency ' + latency);
+      }
+    });
+  });
+
+  run('Tomasulo CDB broadcasts one ready instruction per cycle', function () {
+    const engine = makeEngine('ADDI R1,R0,#1\nADDI R2,R0,#2\nADDI R3,R0,#3');
+    engine.config.cdbWidth = 3;
+    engine.config.latencies.ADDI = 1;
+    runToEnd(engine);
+    const writes = engine.dynamic.map((record) => record.write).filter((cycle) => cycle !== null);
+    const byCycle = {};
+    writes.forEach((cycle) => { byCycle[cycle] = (byCycle[cycle] || 0) + 1; });
+    if (Object.keys(byCycle).some((cycle) => byCycle[cycle] !== 1)) {
+      throw new Error('more than one CDB broadcast occurred in a cycle');
+    }
+  });
+
+  run('Tomasulo STORE waits for FP producer and tracks cache-block conflicts', function () {
+    const addStore = makeEngine('ADD.D F2,F0,F4\nS.D F2,0(R0)');
+    addStore.registerF[0] = 1;
+    addStore.registerF[4] = 2;
+    addStore.issue(addStore.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 });
+    addStore.issue(addStore.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 });
+    const addStation = addStore.storeBuffers.find((station) => station.busy);
+    if (!addStation || addStation.Qk !== 'Add1') {
+      throw new Error('STORE did not wait for ADD.D producer tag');
+    }
+
+    const mulStore = makeEngine('MUL.D F2,F0,F4\nS.D F2,0(R0)');
+    mulStore.registerF[0] = 2;
+    mulStore.registerF[4] = 3;
+    mulStore.issue(mulStore.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 });
+    mulStore.issue(mulStore.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 });
+    const mulStation = mulStore.storeBuffers.find((station) => station.busy);
+    if (!mulStation || mulStation.Qk !== 'Mult1') {
+      throw new Error('STORE did not wait for MUL.D producer tag');
+    }
+
+    const different = makeEngine('S.D F0,0(R0)\nS.D F2,' + 16 + '(R0)');
+    different.registerF[0] = 1;
+    different.registerF[2] = 2;
+    different.issue(different.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 });
+    different.issue(different.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 });
+    different.startMemoryOperations();
+    if (different.storeBuffers.filter((station) => station.state === 'MEM').length !== 2) {
+      throw new Error('two stores in different cache blocks did not use both slots');
+    }
+
+    const same = makeEngine('S.D F0,0(R0)\nS.D F2,8(R0)');
+    same.registerF[0] = 1;
+    same.registerF[2] = 2;
+    same.issue(same.instructions[0], { pc: 0, fetchOrder: 1, iteration: 0 });
+    same.issue(same.instructions[1], { pc: 1, fetchOrder: 2, iteration: 0 });
+    same.startMemoryOperations();
+    if (same.storeBuffers.filter((station) => station.state === 'MEM').length !== 1) {
+      throw new Error('two stores in the same cache block were both started');
+    }
+  });
 })();

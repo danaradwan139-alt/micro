@@ -159,15 +159,17 @@ class Tomasulo {
     });
     candidates.sort((a, b) => a.uid - b.uid);
 
-    candidates.forEach((station, index) => {
-      if (station.op === 'BEQ' || station.op === 'BNE') return;
-      if (this.hasOlderUnresolvedBranch(station.uid)) return;
-      if (index >= this.config.cdbWidth) return;
-      for (let loserIndex = index + 1; loserIndex < candidates.length; loserIndex++) {
-        this.log('CDB conflict: ' + station.name + ' wins, ' + candidates[loserIndex].name + ' waits');
-      }
-      this.broadcastStation(station);
+    if (candidates.length === 0) return;
+
+    const eligible = candidates.filter((station) => !this.hasOlderUnresolvedBranch(station.uid));
+    if (eligible.length === 0) return;
+
+    // The CDB has one broadcast port in this simulator.
+    const winner = eligible[0];
+    eligible.slice(1).forEach((loser) => {
+      this.log('CDB conflict: ' + winner.name + ' wins, ' + loser.name + ' waits');
     });
+    this.broadcastStation(winner);
   }
 
   broadcastStation(station) {
@@ -354,7 +356,18 @@ class Tomasulo {
     });
 
     this.loadBuffers.concat(this.storeBuffers).forEach((station) => {
-      if (!station.busy || station.state !== 'MEM') return;
+      if (!station.busy) return;
+
+      if (station.group === 'STORE' && station.state === 'MEM_DONE') {
+        station.write = this.cycle;
+        station.state = 'DONE_WRITE';
+        const record = this.dynamic.find((item) => item.uid === station.uid);
+        if (record) record.write = this.cycle;
+        this.pendingFree.push(station);
+        return;
+      }
+
+      if (station.state !== 'MEM') return;
       station.remaining--;
       if (station.remaining === 0) {
         if (station.group === 'LOAD') {
@@ -373,12 +386,10 @@ class Tomasulo {
           const record = this.dynamic.find((item) => item.uid === station.uid);
           if (record) { record.execEnd = this.cycle; record.note = station.note; }
         } else {
-          station.state = 'DONE';
+          station.state = 'MEM_DONE';
           station.execEnd = this.cycle;
-          station.write = this.cycle;
           const record = this.dynamic.find((item) => item.uid === station.uid);
-          if (record) { record.write = this.cycle; record.execEnd = this.cycle; record.note = station.note; }
-          this.pendingFree.push(station);
+          if (record) { record.execEnd = this.cycle; record.note = station.note; }
         }
       }
     });
